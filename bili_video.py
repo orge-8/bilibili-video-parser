@@ -378,6 +378,10 @@ class BiliVideoClient:
 
     async def download_image(self, url: str) -> bytes | None:
         """下载雪碧图（hdslb 域）。失败返回 None。"""
+        if not url:
+            return None
+        if url.startswith("//"):
+            url = "https:" + url
         try:
             client = await self._ensure_client()
             resp = await client.get(url)
