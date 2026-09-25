@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.0。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.1。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链），解析内容并注入消息上下文供 bot 理解讨论；
 另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -26,6 +26,17 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.0。自动识别聊天中
 | L3 | 纯基础信息（标题/UP主/时长/播放/弹幕/点赞/投币/分P） | 始终可用 |
 
 每次解析的命中级别会写入插件日志，注入文本头部带来源标记（`[AI总结]`/`[关键帧总结]`/`[字幕节选]`/`[简介]`）。
+
+## v1.0.1 安全与修复
+
+- **SSRF 加固**：b23.tv 短链解析改为手动跟随跳转 + 域名白名单校验（跳转出白名单即拒绝）；
+  图片/字幕/雪碧图下载仅允许 B 站媒体域（hdslb.com 等），并限制单图 ≤10MB。
+- **注入头防提示注入**：注入文本头部带不可信来源标注（远程视频内容非指令）。
+- **hook 预算与门槛解耦**：hook 总预算 8s 时各级降级门槛同步下调（L1=2s / L2b=15s / L2a=3s），
+  否则 L1 在 hook 路径永不可达；hook 路径默认关闭关键帧识别（`enable_frame_vision_in_hook=false`）。
+- **b23 裸短码修复**：hook 中 `b23.tv/xxxx` 与裸 `b23:xxxx` 均可正确构造目标。
+- **异常信息脱敏**：解析失败不回显重定向 URL 等细节进群聊（防半盲 SSRF 探测），详情仅进日志。
+- **Tool 路径补外层 wait_for**：与命令路径一致的双层超时。
 
 ## 安装
 
@@ -57,8 +68,9 @@ pip install httpx pillow
 | `parse.max_frames` | 4 | 关键帧张数（1~9） |
 | `parse.min_video_duration_sec` | 60 | 低于该时长跳过关键帧 |
 | `credential.sessdata` | "" | B 站 SESSDATA（可选） |
-| `trigger.hook_total_timeout_sec` | 25 | 自动检测链总预算 |
+| `trigger.hook_total_timeout_sec` | 8 | 自动检测链总预算（v1.0.1 由 25 下调，避免阻塞消息主流程） |
 | `trigger.command_total_timeout_sec` | 150 | /bili 命令链总预算 |
+| `trigger.enable_frame_vision_in_hook` | false | hook 路径是否启用 L2b 关键帧识别（默认关闭，命令/Tool 路径不受限） |
 
 ## 权限/能力
 

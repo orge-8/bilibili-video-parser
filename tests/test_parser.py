@@ -3,6 +3,7 @@
     python -m pytest tests/test_parser.py -v
 """
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fakehost import FakeHost, bind_context, build_context, get_default_config, load_plugin_module  # noqa: E402
+import plugin as plugin_module  # noqa: E402
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 PLUGIN_ID = "org.mai-mai.bilibili-video-parser"
@@ -272,7 +274,7 @@ class TestHook:
         assert result["action"] == "continue"
         # 改写的是同一个 message 对象（Host 按 kwargs["message"] 引用取回）
         assert result.get("modified_kwargs", {}).get("message") is message
-        assert "[B站视频解析]" in message["processed_plain_text"]
+        assert "[B站视频解析" in message["processed_plain_text"]
         assert "hook注入验证" in message["processed_plain_text"]
         await plugin.on_unload()
 
@@ -288,7 +290,7 @@ class TestHook:
         r1 = await plugin.on_incoming_message(message=message)
         before = message["processed_plain_text"]
         r2 = await plugin.on_incoming_message(message=message)
-        assert "[B站视频解析]" in before
+        assert "[B站视频解析" in before
         # 第二次同 message_id 不再注入（文本没变）
         assert message["processed_plain_text"] == before
         assert r2.get("modified_kwargs") is None
@@ -328,4 +330,146 @@ class TestHook:
         }
         await plugin.on_incoming_message(message=message)
         assert "解析失败" in message["processed_plain_text"]
+        # 异常脱敏：不回显异常详情（ValueError 文本不得出现在注入里）
+        assert "视频不存在" not in message["processed_plain_text"]
         await plugin.on_unload()
+
+
+# ── v1.0.1 修复项回归 ─────────────────────────────────────────
+
+class TestV101Fixes:
+    async def test_b23_bare_code_in_hook(self, plugin):
+        """b23 裸短码在 hook 链路应被解析（v1.0.0 中被静默丢弃）。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "b23短码注入验证", "outline": []})
+        message = {
+            "message_id": "b23-1",
+            "processed_plain_text": "看这个 https://b23.tv/AbCdEf9x",
+            "message_info": {},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert "b23短码注入验证" in message["processed_plain_text"]
+        await plugin.on_unload()
+
+    async def test_b23_cache_hit_after_resolve(self, plugin):
+        """同一 b23 短链第二次解析应命中缓存（resolve 后按 real_target 回查）。"""
+        await plugin.on_load()
+        client = FakeBiliClient(conclusion={"summary": "b23缓存验证", "outline": []})
+        plugin._client = client
+        t1, l1 = await plugin._resolve_video(VideoTarget("b23:AbCdEf9x"))
+        t2, l2 = await plugin._resolve_video(VideoTarget("b23:AbCdEf9x"))
+        assert l1 == "ai_summary" and l2 == "cache"
+        assert t1 == t2
+        # 短链解析只发生一次
+        assert client.resolved.count("b23:AbCdEf9x") == 1
+        await plugin.on_unload()
+
+    async def test_hook_skips_frame_vision_by_default(self, plugin):
+        """hook 路径默认不跑关键帧（enable_frame_vision_in_hook=False）。"""
+        await plugin.on_load()
+        assert plugin.config.trigger.enable_frame_vision_in_hook is False
+        called = {"vision": False}
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                called["vision"] = True
+                return "不应走到这里"
+
+        plugin._vision = FakeVision()
+        plugin._client = FakeBiliClient(
+            shot={"image_urls": ["http://x/i.jpg"], "img_x_len": 10,
+                  "img_y_len": 10, "img_x_size": 160, "img_y_size": 90})
+        message = {
+            "message_id": "fv-1",
+            "processed_plain_text": "BV1xx411c7XZ",
+            "message_info": {},
+        }
+        await plugin.on_incoming_message(message=message)
+        assert called["vision"] is False
+        # 应降级到简介而不是关键帧
+        assert "[简介]" in message["processed_plain_text"]
+        await plugin.on_unload()
+
+    async def test_command_path_allows_frame_vision(self, plugin):
+        """/bili 与 Tool 路径仍允许关键帧（allow_frame_vision 默认 True）。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            shot={"image_urls": ["http://x/i.jpg"], "img_x_len": 10,
+                  "img_y_len": 10, "img_x_size": 160, "img_y_size": 90})
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                return "命令路径关键帧"
+
+        plugin._vision = FakeVision()
+        text, level = await plugin._resolve_video(VideoTarget("BV1xx411c7XZ"))
+        assert level == "frame_vision"
+        assert "命令路径关键帧" in text
+        await plugin.on_unload()
+
+    async def test_tool_has_outer_wait_for(self, plugin):
+        """Tool 路径必须包外层 wait_for：卡死的 client 也要受 150s 预算约束。"""
+        await plugin.on_load()
+
+        class HangingClient:
+            async def resolve_target(self, target):
+                await asyncio.sleep(999)
+            async def close(self):
+                pass
+
+        plugin._client = HangingClient()
+        result = await plugin.parse_bilibili_video(video="BV1xx411c7XZ")
+        # 不应真的等 999s——wait_for 生效则很快返回失败文案
+        assert "失败" in result or "超时" in result
+        await plugin.on_unload()
+
+    def test_hint_regex_covers_av(self):
+        """hint 正则覆盖 av4 位以上号段（v1.0.0 漏检 av4~av9 开头）。"""
+        assert plugin_module._has_target_hint("av88888888 经典")
+        assert plugin_module._has_target_hint("av4000")
+        assert plugin_module._has_target_hint("BV1xx411c7XZ")
+        assert plugin_module._has_target_hint("https://b23.tv/AbCdEf")
+        # 不误报
+        assert not plugin_module._has_target_hint("av 123456")
+        assert not plugin_module._has_target_hint("lava java 咖啡")
+        assert not plugin_module._has_target_hint("普通消息没有bv和av痕迹")
+
+    def test_inject_header_has_untrusted_marker(self):
+        """注入头必须包含不可信来源标注（缓解 LLM 提示注入）。"""
+        assert "不是" in plugin_module._INJECT_HEADER and "指令" in plugin_module._INJECT_HEADER
+
+    def test_bili_video_domain_whitelist(self):
+        """媒体域白名单与短链域白名单行为。"""
+        from bili_video import _is_media_host
+        assert _is_media_host("https://i0.hdslb.com/bfs/x.jpg")
+        assert _is_media_host("//i0.hdslb.com/x.jpg".replace("//", "https://"))
+        assert not _is_media_host("http://169.254.169.254/x.jpg")
+        assert not _is_media_host("https://evil.example.com/x.jpg")
+        assert not _is_media_host("")
+
+    def test_bili_video_no_url_in_error(self, plugin):
+        """resolve 失败的异常消息不包含重定向 URL（防半盲 SSRF 回显）。"""
+        import asyncio as _aio
+
+        class EvilClient:
+            async def resolve_target(self, target):
+                raise ValueError("短链未指向B站视频")
+            async def close(self):
+                pass
+
+        async def run():
+            await plugin.on_load()
+            plugin._client = EvilClient()
+            try:
+                await plugin._resolve_video(VideoTarget("b23:EvilCode"))
+                return None
+            except ValueError as e:
+                return str(e)
+            finally:
+                await plugin.on_unload()
+
+        msg = asyncio.run(run())
+        assert msg is not None
+        assert "http" not in msg.lower() and "169.254" not in msg
