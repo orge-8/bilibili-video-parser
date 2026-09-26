@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.3。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.4。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -26,6 +26,17 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.3。自动识别聊天中
 | L3 | 纯基础信息（标题/UP主/时长/播放/弹幕/点赞/投币/分P） | 始终可用 |
 
 每次解析的命中级别会写入插件日志，注入文本头部带来源标记（`[AI总结]`/`[关键帧总结]`/`[字幕节选]`/`[简介]`）。
+
+## v1.0.4 修复：NapCat get_msg 回查（根治方案）
+
+- **参考实现**：[Mettafy/bilibili_video_parser](https://github.com/Mettafy/bilibili_video_parser)
+  Maisaka 版 `runtime/napcat_resolver.py`——小程序卡片链接不在 MaiBot 消息体里时，
+  调适配器 API `adapter.napcat.message.get_msg` 回查 NapCat 原始消息（json 段完好）。
+- **兜底链升级**：卡片无链接时 1) NapCat get_msg 回查 → 深度扫描（字符串自动
+  json.loads 展开，dict 按 `jumpUrl`/`qqdocurl`/`meta`/`detail_1`/`miniapp` 等优先键遍历）
+  提取目标；2) 通道不可用/未命中 → 回退标题反查（v1.0.3）。
+- **通道兼容**：`ctx.api.call`（SDK 2.8.2+）→ `call_capability("api.call")`
+  （SDK 2.8.1，Host 支持即可）→ 双通道都失败才回退反查。get_msg 10s 超时。
 
 ## v1.0.3 修复：小程序卡片标题反查兜底
 

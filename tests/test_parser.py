@@ -615,3 +615,108 @@ class TestV103TitleSearch:
         assert result["action"] == "continue"
         assert message["processed_plain_text"] == original
         await plugin.on_unload()
+
+
+# ── v1.0.4 修复项回归：NapCat get_msg 回查（上游 Maisaka 版同款方案） ──
+
+class TestV104NapcatGetMsg:
+    """MaiBot 消息体丢 json 载荷时，调适配器 get_msg API 回查原始消息。"""
+
+    def test_collect_candidate_texts_parses_nested_json(self):
+        """深度扫描：字符串内嵌 JSON 要被解析展开；优先键先扫。"""
+        cls = plugin_module.BilibiliVideoParserPlugin
+        import json as _json
+        ark = _json.dumps({
+            "meta": {"detail_1": {
+                "qqdocurl": "https://b23.tv/AbCdEf9x",
+                "title": "某视频"}},
+            "prompt": "哔哩哔哩：某视频",
+        }).replace("/", "\\/")  # 模拟 QQ 转义形态
+        detail = {"message": [{"type": "json", "data": {"data": ark}}]}
+        candidates: list = []
+        cls._collect_candidate_texts(detail, candidates, seen=set())
+        joined = "\n".join(candidates)
+        assert "b23.tv/AbCdEf9x" in joined
+        # 还原转义后可提取
+        hits = plugin_module.extract_targets_from_text(
+            plugin_module.BilibiliVideoParserPlugin._unescape_json_url(joined))
+        assert ("AbCdEf9x", "b23") in hits
+
+    async def test_hook_get_msg_channel_injects(self, plugin):
+        """卡片无链接 + get_msg 通道可用 → 回查命中 → 注入。"""
+        import json as _json
+        import types as _types
+
+        ark = _json.dumps({
+            "meta": {"detail_1": {"qqdocurl": "https://b23.tv/AbCdEf9x"}}
+        }).replace("/", "\\/")
+
+        class FakeAPI:
+            async def call(self, api_name, version="", **kwargs):
+                assert api_name == "adapter.napcat.message.get_msg"
+                assert kwargs.get("message_id") == "mp-card-gm-1"
+                return {
+                    "message_id": "mp-card-gm-1",
+                    "message": [{"type": "json",
+                                 "data": {"data": ark}}],
+                }
+
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "get_msg回查注入验证", "outline": []})
+        # SDK 2.8.1 无 ctx.api，测试里挂一个假代理
+        plugin.ctx.api = _types.SimpleNamespace(call=FakeAPI().call)
+        try:
+            message = {
+                "message_id": "mp-card-gm-1",
+                "processed_plain_text":
+                    "[小程序] 哔哩哔哩：【洛天依原创】杀人兔 - QGRay",
+                "raw_message": [{"type": "text",
+                                 "data": {"text": "[小程序]"}}],
+                "message_info": {},
+            }
+            result = await plugin.on_incoming_message(message=message)
+            assert result["action"] == "continue"
+            assert "get_msg回查注入验证" in message["processed_plain_text"]
+        finally:
+            await plugin.on_unload()
+
+    async def test_hook_get_msg_unavailable_falls_to_title_search(self, plugin):
+        """get_msg 通道不可用（api.call 抛错）→ 回退标题反查。"""
+        import types as _types
+
+        class BrokenAPI:
+            async def call(self, *a, **k):
+                raise PermissionError("不允许调用")
+
+        class SearchClient(FakeBiliClient):
+            async def search_by_title(self, kw):
+                assert "杀人兔" in kw
+                return VideoTarget("BV1xx411c7XZ")
+
+        await plugin.on_load()
+        plugin._client = SearchClient(
+            conclusion={"summary": "回退反查注入验证", "outline": []})
+        plugin.ctx.api = _types.SimpleNamespace(call=BrokenAPI().call)
+        try:
+            message = {
+                "message_id": "mp-card-gm-2",
+                "processed_plain_text":
+                    "[小程序] 哔哩哔哩：【洛天依原创】杀人兔 - QGRay",
+                "raw_message": [],
+                "message_info": {},
+            }
+            result = await plugin.on_incoming_message(message=message)
+            assert result["action"] == "continue"
+            assert "回退反查注入验证" in message["processed_plain_text"]
+        finally:
+            await plugin.on_unload()
+
+    async def test_looks_like_bili_card(self):
+        cls = plugin_module.BilibiliVideoParserPlugin
+        assert cls._looks_like_bili_card("[小程序] 哔哩哔哩：标题")
+        assert cls._looks_like_bili_card("[json] {...}")
+        assert cls._looks_like_bili_card("哔哩哔哩：无链接标题文本")
+        # 有链接/ID 的普通消息不进卡片兜底
+        assert not cls._looks_like_bili_card("看这个 BV1xx411c7XZ")
+        assert not cls._looks_like_bili_card("今天天气不错")
