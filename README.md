@@ -1,8 +1,8 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.1。自动识别聊天中的 B 站视频
-（BV/av 号、bilibili.com 链接、b23.tv 短链），解析内容并注入消息上下文供 bot 理解讨论；
-另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.2。自动识别聊天中的 B 站视频
+（BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
+上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
 参考：[YukiSakiko/content_understanding_plugin](https://github.com/YukiSakiko/content_understanding_plugin)
 （hook 注入形态）、[Mettafy/bilibili_video_parser](https://github.com/Mettafy/bilibili_video_parser)
@@ -26,6 +26,14 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.1。自动识别聊天中
 | L3 | 纯基础信息（标题/UP主/时长/播放/弹幕/点赞/投币/分P） | 始终可用 |
 
 每次解析的命中级别会写入插件日志，注入文本头部带来源标记（`[AI总结]`/`[关键帧总结]`/`[字幕节选]`/`[简介]`）。
+
+## v1.0.2 修复：QQ 小程序分享卡片
+
+- **小程序卡片识别**：QQ 哔哩哔哩小程序卡片（ark/json 段）的跳转链接藏在 JSON 字符串里，
+  且为转义形态（`https:\/\/b23.tv\/xxx`）。hook 现在会扫描 raw_message 的 str/list/json 段，
+  还原 `\/`、`\u002F`、`\u0026` 转义后提取 b23 短链并正常解析注入。
+- **诊断埋点**：小程序卡片提取不到目标时输出日志 `小程序卡片未提取到B站目标，原文片段: ...`，
+  用于区分「适配器未转发 json 载荷」与「提取失败」。
 
 ## v1.0.1 安全与修复
 

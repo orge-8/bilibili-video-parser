@@ -6,6 +6,7 @@
 import asyncio
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -473,3 +474,71 @@ class TestV101Fixes:
         msg = asyncio.run(run())
         assert msg is not None
         assert "http" not in msg.lower() and "169.254" not in msg
+
+
+# ── v1.0.2 修复项回归：QQ 小程序卡片提取 ─────────────────────
+
+class TestV102MiniprogramCard:
+    """QQ 小程序分享卡片：链接藏在 json 段的转义 URL 里（真机 2026-09-26）。"""
+
+    def test_unescape_json_url(self):
+        """/、\\u002F、\\u0026 三种转义都要还原。"""
+        cls = plugin_module.BilibiliVideoParserPlugin
+        esc = ('{"a":"https:\\/\\/b23.tv\\/AbCdEf9x",'
+               '"b":"https:\\u002F\\u002Fb23.tv\\u002FQtRe5Wc",'
+               '"c":"\\u0026nbsp"}')
+        out = cls._unescape_json_url(esc)
+        assert "https://b23.tv/AbCdEf9x" in out
+        assert "https://b23.tv/QtRe5Wc" in out
+        assert "&nbsp" in out
+
+    async def test_hook_extracts_b23_from_json_segment(self, plugin):
+        """json 段（list raw_message）里的转义 b23 链接应触发解析注入。"""
+        import json as _json
+        ark = _json.dumps({
+            "meta": {"detail_1": {"qqdocurl": "https://b23.tv/AbCdEf9x"}}
+        }).replace("/", "\\/")  # 模拟 QQ 卡片的 \/ 转义形态
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "小程序卡片注入验证", "outline": []})
+        message = {
+            "message_id": "mp-card-1",
+            "processed_plain_text": "[小程序] 哔哩哔哩：某视频标题",
+            "raw_message": [{"type": "json", "data": {"data": ark}}],
+            "message_info": {},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert "小程序卡片注入验证" in message["processed_plain_text"]
+        await plugin.on_unload()
+
+    async def test_hook_no_target_card_leaves_diagnostic_log(self, plugin):
+        """小程序卡片但提取不到目标：不注入，留诊断日志（区分载荷缺失 vs 提取失败）。"""
+        await plugin.on_load()
+        logs: list[str] = []
+
+        class LogCap:
+            def info(self, msg, *a, **k):
+                logs.append(str(msg))
+            def warning(self, msg, *a, **k):
+                logs.append(str(msg))
+
+        # PluginContext 的 ctx/logger 均为只读 property，手动替换类级 logger property
+        ctx_type = type(plugin.ctx)
+        sentinel = object()
+        original_prop = ctx_type.__dict__.get("logger", sentinel)
+        setattr(ctx_type, "logger", property(lambda self: LogCap()))
+        try:
+            message = {
+                "message_id": "mp-card-2",
+                "processed_plain_text": "[小程序] 哔哩哔哩：无链接卡片",
+                "raw_message": [{"type": "json", "data": {"data": "{}"}}],
+                "message_info": {},
+            }
+            result = await plugin.on_incoming_message(message=message)
+            assert result["action"] == "continue"
+            assert any("小程序卡片未提取到B站目标" in x for x in logs)
+        finally:
+            if original_prop is not sentinel:
+                setattr(ctx_type, "logger", original_prop)
+            await plugin.on_unload()
