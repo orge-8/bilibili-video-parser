@@ -377,12 +377,20 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         scan_text = self._collect_scan_text(message)
         hits = extract_targets_from_text(scan_text)
         if not hits:
-            # 诊断埋点：小程序卡片是已知藏链接形态，无目标时留痕区分
-            # 「载荷没转发」与「提取失败」（QQ 小程序卡片实测 2026-09-26）
+            # 诊断埋点：小程序卡片是已知藏链接形态，无目标时输出结构摘要
+            # 区分「适配器没转发 raw/json 载荷」vs「json 有但字段形态未覆盖」
             if "小程序" in scan_text or "哔哩哔哩" in scan_text:
-                excerpt = scan_text.replace("\n", " ")[:200]
+                # b23 子串在转义形态下依然原样保留，可作关键词探测
+                raw_any = message.get("raw_message")
+                try:
+                    raw_ser = repr(raw_any)
+                except Exception:
+                    raw_ser = "<unserializable>"
+                has_b23 = "b23" in raw_ser.lower()
+                shape = self._describe_message_shape(message)
                 self.ctx.logger.info(
-                    f"小程序卡片未提取到B站目标，原文片段: {excerpt}")
+                    f"小程序卡片未提取到B站目标 | raw含b23关键词={has_b23} | "
+                    f"消息结构: {shape}")
             return {"action": "continue"}
 
         # message_id 去重
@@ -488,6 +496,29 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                     parts.append(str(data or ""))
         scan = "\n".join(p for p in parts if p)
         return cls._unescape_json_url(scan)
+
+    @classmethod
+    def _describe_message_shape(cls, message: dict) -> str:
+        """消息结构摘要（只出字段名/类型/段类型/长度，不出内容，防泄漏）。"""
+        parts = []
+        for key, val in message.items():
+            if isinstance(val, list):
+                segs = []
+                for seg in val[:6]:
+                    if isinstance(seg, dict):
+                        stype = str(seg.get("type") or "?")
+                        data = seg.get("data")
+                        dtype = (type(data).__name__ or "?")
+                        dlen = len(repr(data)) if data is not None else 0
+                        segs.append(f"{stype}({dtype},{dlen})")
+                    else:
+                        segs.append(type(seg).__name__)
+                parts.append(f"{key}=list[{len(val)}]({','.join(segs)})")
+            elif isinstance(val, dict):
+                parts.append(f"{key}=dict({','.join(list(val.keys())[:8])})")
+            else:
+                parts.append(f"{key}={type(val).__name__}({len(str(val))})")
+        return " ".join(parts)
 
     def _chat_allowed(self, message: dict, kwargs: dict) -> bool:
         cfg = self.config.parse
