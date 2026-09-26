@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.2。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.3。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -26,6 +26,16 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.2。自动识别聊天中
 | L3 | 纯基础信息（标题/UP主/时长/播放/弹幕/点赞/投币/分P） | 始终可用 |
 
 每次解析的命中级别会写入插件日志，注入文本头部带来源标记（`[AI总结]`/`[关键帧总结]`/`[字幕节选]`/`[简介]`）。
+
+## v1.0.3 修复：小程序卡片标题反查兜底
+
+- **根因确认**（真机 16:58 日志）：QQ 小程序卡片的 json 载荷在 napcat-adapter → MaiBot
+  管线中被剥掉，`raw_message` 只剩 2 个 text 段（标题文本 + 图片描述），b23 关键词不存在——
+  插件侧无链接可提取。
+- **标题反查兜底**：卡片文本含 `哔哩哔哩：<标题>` 时，用标题调用 B 站搜索接口
+  （`search/type`，WBI 签名）取首个视频结果，走既有解析链注入。反查失败/无结果时静默
+  （仅日志留痕，不注入）。
+- 注入行为与链接解析路径一致（同款缓存、降级链、注入头）。
 
 ## v1.0.2 修复：QQ 小程序分享卡片
 

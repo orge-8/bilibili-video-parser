@@ -512,8 +512,8 @@ class TestV102MiniprogramCard:
         assert "小程序卡片注入验证" in message["processed_plain_text"]
         await plugin.on_unload()
 
-    async def test_hook_no_target_card_leaves_diagnostic_log(self, plugin):
-        """小程序卡片但提取不到目标：不注入，留诊断日志（区分载荷缺失 vs 提取失败）。"""
+    async def test_hook_no_target_card_falls_to_title_search(self, plugin):
+        """小程序卡片无链接目标：走标题反查兜底（v1.0.3），反查失败则静默。"""
         await plugin.on_load()
         logs: list[str] = []
 
@@ -528,17 +528,90 @@ class TestV102MiniprogramCard:
         sentinel = object()
         original_prop = ctx_type.__dict__.get("logger", sentinel)
         setattr(ctx_type, "logger", property(lambda self: LogCap()))
+
+        class SearchNoneClient(FakeBiliClient):
+            searched: list = []
+
+            async def search_by_title(self, kw):
+                SearchNoneClient.searched.append(kw)
+                return None
+
+        plugin._client = SearchNoneClient()
+        original = "[小程序] 哔哩哔哩：无链接卡片"
         try:
             message = {
                 "message_id": "mp-card-2",
-                "processed_plain_text": "[小程序] 哔哩哔哩：无链接卡片",
+                "processed_plain_text": original,
                 "raw_message": [{"type": "json", "data": {"data": "{}"}}],
                 "message_info": {},
             }
             result = await plugin.on_incoming_message(message=message)
             assert result["action"] == "continue"
-            assert any("小程序卡片未提取到B站目标" in x for x in logs)
+            assert message["processed_plain_text"] == original
+            # 标题反查被触发且无结果
+            assert SearchNoneClient.searched == ["无链接卡片"]
+            assert any("反查无结果" in x for x in logs)
         finally:
             if original_prop is not sentinel:
                 setattr(ctx_type, "logger", original_prop)
             await plugin.on_unload()
+
+
+# ── v1.0.3 修复项回归：小程序卡片标题反查 ─────────────────────
+
+class TestV103TitleSearch:
+    """json 载荷被管线剥掉后（真机 16:58 实证 raw 只剩 text 段），
+    用卡片标题反查 B 站搜索兜底。"""
+
+    def test_extract_card_title(self):
+        cls = plugin_module.BilibiliVideoParserPlugin
+        t = cls._extract_card_title(
+            "[小程序] 哔哩哔哩：【洛天依原创】杀人兔 - QGRay [图片：截图] 图片[未识别]")
+        assert t == "【洛天依原创】杀人兔 - QGRay"
+        # 非 B 站小程序 / 过短标题
+        assert cls._extract_card_title("[小程序] 某App：标题") == ""
+        assert cls._extract_card_title("[小程序] 哔哩哔哩：短") == ""
+
+    async def test_hook_falls_back_to_title_search(self, plugin):
+        """无链接卡片 → 标题反查命中 → 正常注入解析结果。"""
+        await plugin.on_load()
+
+        class SearchClient(FakeBiliClient):
+            async def search_by_title(self, kw):
+                assert "杀人兔" in kw
+                return VideoTarget("BV1xx411c7XZ")
+
+        plugin._client = SearchClient(
+            conclusion={"summary": "标题反查注入验证", "outline": []})
+        message = {
+            "message_id": "mp-card-title-1",
+            "processed_plain_text":
+                "[小程序] 哔哩哔哩：【洛天依原创】杀人兔 - QGRay",
+            "raw_message": [{"type": "text", "data": {"text": "[小程序]"}}],
+            "message_info": {},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert "标题反查注入验证" in message["processed_plain_text"]
+        await plugin.on_unload()
+
+    async def test_hook_title_search_no_result_silent(self, plugin):
+        """反查无结果：不注入不报错（消息保持原样）。"""
+        await plugin.on_load()
+
+        class SearchNoneClient(FakeBiliClient):
+            async def search_by_title(self, kw):
+                return None
+
+        plugin._client = SearchNoneClient()
+        original = "[小程序] 哔哩哔哩：不存在的视频标题"
+        message = {
+            "message_id": "mp-card-title-2",
+            "processed_plain_text": original,
+            "raw_message": [],
+            "message_info": {},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert message["processed_plain_text"] == original
+        await plugin.on_unload()

@@ -314,6 +314,41 @@ class BiliVideoClient:
 
     # -- 业务接口 --
 
+    async def search_by_title(self, keyword: str) -> VideoTarget | None:
+        """标题关键词搜索 → 取首个视频结果的 VideoTarget（无结果/失败返回 None）。
+
+        用于 QQ 小程序卡片丢 json 载荷时的兜底：卡片文本只剩标题，
+        用标题反查 B 站搜索接口拿回视频。需要 WBI 签名。
+        """
+        kw = (keyword or "").strip()
+        if not kw:
+            return None
+        try:
+            mixin_key = await self._ensure_mixin_key()
+        except Exception:
+            return None
+        params = _wbi_sign({
+            "search_type": "video",
+            "keyword": kw[:80],
+            "page": 1,
+            "page_size": 5,
+        }, mixin_key)
+        try:
+            data = await self._get_json(
+                f"{API_BASE}/x/web-interface/search/type", params)
+        except Exception:
+            return None
+        if data.get("code") != 0:
+            return None
+        for item in (data.get("data") or {}).get("result") or []:
+            # result 里的 type 字段区分视频/直播/用户等，只收视频
+            if str(item.get("type") or "") != "video":
+                continue
+            bvid = str(item.get("bvid") or "").strip()
+            if bvid.startswith("BV") and len(bvid) == 12:
+                return VideoTarget(bvid)
+        return None
+
     async def get_video_info(self, target: VideoTarget) -> dict[str, Any]:
         """L3 基础信息。返回 dict：
 
