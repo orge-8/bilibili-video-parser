@@ -117,8 +117,11 @@ pip install httpx pillow
 |---|---|---|
 | ① | `python -m pytest tests/ -q` | 行为与回归（128 条，含源码级守卫） |
 | ② | `python tests/smoke_test.py` | fakehost 端到端：组件注册 + 命令/工具/hook 实际调用 |
-| ③ | `python <devkit>/check_plugin.py .` | manifest / 组件 / 依赖 / 命名规范静态检查 |
+| ③ | `python ~/.workbuddy/skills/maibot-plugin-prep/scripts/check_plugin.py`（**cwd = 插件目录，不带参数**） | manifest / 组件 / 依赖 / 命名规范静态检查 |
 | ④ | `<host>/python-env/python.exe tests/host_load_probe.py` | **真机宿主加载闸**（见下） |
+
+> ③ 认准上面这个副本。`check_plugin.py` 在本机有多份拷贝，`~/maibot-dev-tools/` 下那份是
+> **较早的简版**（输出 `[OK]` 且多 24 条），拿它跑出来的数字和历次门禁记录对不上。
 
 ### 为什么需要 ④ `host_load_probe.py`
 
@@ -382,6 +385,8 @@ planner hook 贴着**轮次开始**触发（19:33:52 开始第 2 轮 → 轮内 
   `_is_timeout` 三分支（内层 RPC / 标准超时 / 真异常排除）、管理器超时落 reason、
   真·空文本仍报空（反向锁定）、后台日志读真原因、`getattr` 降级、两条源码级守卫）；
   smoke PASS（command1/tool1/hook_handler3）、check_plugin PASS37 WARN4 FAIL0。
+  （4 条 WARN 均为已知可接受项：装饰器名与 def 名不同 ×2、声明但未用 api.call/llm.generate、
+  `call_capability` 未映射。）
 
 ### 本机实例实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）
 
