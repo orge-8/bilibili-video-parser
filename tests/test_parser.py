@@ -778,3 +778,67 @@ class TestV106InjectIdempotency:
         text = message["processed_plain_text"]
         assert text.count("多视频注入") == 2  # 两个视频各一次
         await plugin.on_unload()
+
+
+# ── v1.0.7 修复项回归：L1 conclusion 接口（真机 12:59 配 SESSDATA 仍降级） ──
+
+class TestV107Conclusion:
+    """view/conclusion/get 需 WBI 签名 + SESSDATA；旧代码路径少了 /get
+    且未签名，L1 从上线起就静默失败。"""
+
+    @staticmethod
+    def _make_client(payload=None):
+        """直接测真 BiliVideoClient（FakeBiliClient 的 get_ai_conclusion
+        是 mock，覆盖了真实现），捕获 _get_json 调用。"""
+        from bili_video import BiliVideoClient
+
+        captured = {}
+
+        class CapClient(BiliVideoClient):
+            async def _ensure_mixin_key(self):
+                return "d4c4a1b2c3d4e5f6a7b8c9d0e1f2a3b4"
+
+            async def _get_json(self, url, params=None, extra_headers=None):
+                captured["url"] = url
+                captured["params"] = dict(params or {})
+                return payload
+
+        return CapClient(), captured
+
+    async def test_conclusion_uses_signed_get_url(self):
+        """断言请求打到 /view/conclusion/get 且带 w_rid 签名。"""
+        client, captured = self._make_client({
+            "code": 0,
+            "data": {
+                "code": 0,
+                "model_result": {
+                    "summary": "官方总结内容",
+                    "outline": [{"title": "开场"}],
+                },
+            },
+        })
+        result = await client.get_ai_conclusion(
+            {"bvid": "BV1Sq4y167Rj", "cid": 12345, "owner_mid": 678})
+        assert result == {"summary": "官方总结内容",
+                          "outline": [{"title": "开场"}]}
+        assert captured["url"].endswith("/x/web-interface/view/conclusion/get")
+        assert captured["params"]["w_rid"]          # 已签名
+        assert captured["params"]["wts"]
+        assert captured["params"]["bvid"] == "BV1Sq4y167Rj"
+        assert captured["params"]["cid"] == "12345"  # _wbi_sign 统一转 str
+        assert captured["params"]["up_mid"] == "678"
+
+    async def test_conclusion_records_failure_reasons(self):
+        """接口失败/无摘要时记录可读原因（排障观测）。"""
+        client, _ = self._make_client({"code": -403, "message": "访问权限不足"})
+        r = await client.get_ai_conclusion(
+            {"bvid": "BV1Sq4y167Rj", "cid": 1, "owner_mid": 2})
+        assert r is None
+        assert "-403" in client.last_conclusion_error
+
+        client2, _ = self._make_client(
+            {"code": 0, "data": {"code": 1, "model_result": {}}})
+        r = await client2.get_ai_conclusion(
+            {"bvid": "BV1Sq4y167Rj", "cid": 1, "owner_mid": 2})
+        assert r is None
+        assert "data.code=1" in client2.last_conclusion_error

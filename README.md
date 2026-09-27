@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.6。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.7。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,18 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.7 修复：L1 官方 AI 总结接口（从未成功过的隐藏 bug）
+
+- **根因**：`get_ai_conclusion` 接口路径写错（`/view/conclusion` 少了 `/get` 后缀）且
+  未做 WBI 签名——该接口要求 **WBI 签名 + SESSDATA 双必需**（限制游客访问），
+  L1 自上线起就静默 404 降级，配不配 SESSDATA 都一样。
+- **修复**：路径改 `/x/web-interface/view/conclusion/get`，补 WBI 签名
+  （复用 `_ensure_mixin_key`），失败原因写入 `last_conclusion_error` 并透出到
+  降级日志（区分 `-403 权限不足` / `data.code=1 未识别到语音` / `-1 不支持`）。
+- **新增探针**：`tests/probe_conclusion.py`——真机插件目录下运行
+  `python tests/probe_conclusion.py <BV号>`，自动读 config.toml 的 SESSDATA，
+  依次测 view → nav 登录态 → conclusion/get，直出失败原因。
 
 ## v1.0.6 修复：注入幂等守卫（适配 MaiBot 1.3.0）
 

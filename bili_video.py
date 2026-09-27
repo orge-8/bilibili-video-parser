@@ -411,26 +411,45 @@ class BiliVideoClient:
         }
 
     async def get_ai_conclusion(self, info: dict[str, Any]) -> dict[str, Any] | None:
-        """L1 官方 AI 总结。返回 {summary, outline} 或 None（无总结/失败）。"""
+        """L1 官方 AI 总结。返回 {summary, outline} 或 None（无总结/失败）。
+
+        接口: /x/web-interface/view/conclusion/get —— WBI 签名 + SESSDATA
+        双必需（限制游客访问）。失败原因写入 self.last_conclusion_error。
+        """
+        self.last_conclusion_error = None
         if not info.get("cid") or not info.get("bvid"):
+            self.last_conclusion_error = "view 缺少 cid/bvid"
             return None
-        params = {
-            "bvid": info["bvid"],
-            "cid": info["cid"],
-            "up_mid": info.get("owner_mid") or 0,
-        }
         try:
+            mixin_key = await self._ensure_mixin_key()
+            params = _wbi_sign({
+                "bvid": info["bvid"],
+                "cid": info["cid"],
+                "up_mid": info.get("owner_mid") or 0,
+            }, mixin_key)
             data = await self._get_json(
-                f"{API_BASE}/x/web-interface/view/conclusion", params
+                f"{API_BASE}/x/web-interface/view/conclusion/get", params
             )
-        except Exception:
+        except Exception as e:
+            self.last_conclusion_error = (
+                f"conclusion 请求异常: {type(e).__name__}: {str(e)[:120]}")
             return None
         if data.get("code") != 0:
+            # -403 权限不足 = 未带/带错 SESSDATA；-400 请求错误
+            self.last_conclusion_error = (
+                f"conclusion code={data.get('code')} msg={data.get('message')}")
             return None
-        model_result = ((data.get("data") or {}).get("model_result") or {})
+        d = data.get("data") or {}
+        # data.code: 0=有摘要, 1=无摘要(未识别到语音), -1=不支持(敏感内容等)
+        if d.get("code") not in (0, None):
+            self.last_conclusion_error = (
+                f"data.code={d.get('code')}（1=未识别到语音, -1=不支持AI摘要）")
+            return None
+        model_result = d.get("model_result") or {}
         summary = str(model_result.get("summary") or "").strip()
         outline = model_result.get("outline") or []
         if not summary and not outline:
+            self.last_conclusion_error = "model_result 为空（无摘要内容）"
             return None
         # outline: [{title, part_outline: [{timestamp, content}]}]
         return {"summary": summary, "outline": outline}
