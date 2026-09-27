@@ -643,14 +643,26 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
 
     async def _adapter_send_any(self, api_name: str,
                                 candidates: list[dict]) -> bool:
-        """按候选参数集依次调用适配器 API，首个被接受即成功。"""
+        """按候选参数集依次调用适配器 API，首个被接受即成功。
+
+        全部失败时打 warning 列出各候选的参数名与实际返回值——老 Host 场景下
+        （无 send 能力）靠这条日志直接看出当前适配器认哪个参数名。
+        """
+        _KEYS = ("user_id", "user_uin", "qq", "target_id",
+                 "group_id", "group_uin")
+        errors: list[str] = []
         for args in candidates:
+            key = next((k for k in _KEYS if k in args), "?")
             try:
                 result = await self._call_adapter_api(api_name, **args)
-            except Exception:
+            except Exception as exc:  # 通道本身不可用
+                errors.append(f"{key}: {type(exc).__name__} {exc}")
                 continue
             if self._send_result_ok(result):
                 return True
+            errors.append(f"{key}: 返回 {str(result)[:160]}")
+        self.ctx.logger.warning(
+            f"适配器补发全部候选参数失败 {api_name} → " + " | ".join(errors))
         return False
 
     async def _call_adapter_api(self, api_name: str, **args) -> Any:
