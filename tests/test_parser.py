@@ -1497,7 +1497,12 @@ class TestV113BackgroundObservability:
         await plugin.on_unload()
 
     async def test_task_logs_vlm_empty(self, plugin):
-        """VLM 返回空 → 留痕。"""
+        """VLM 无产出 → 必须留痕（v1.0.18 起报**真实原因**，不再写死「返回空」）。
+
+        原前提（日志写死「VLM 返回空」）已被 v1.0.18 推翻：现在日志读
+        `_vision_failure_reason()`。本桩（FakeVision）**不带** `last_failure_reason`
+        ⇒ 走 `getattr` 降级为「未返回内容」。意图不变：失败**绝不静默**。
+        """
         self._bind_host(plugin)
         await plugin.on_load()
         self._stub(plugin, vision_result="")
@@ -1505,7 +1510,8 @@ class TestV113BackgroundObservability:
             await plugin._bg_frame_vision_task(
                 VideoTarget("BV1xx411c7XZ"), self._msg())
         assert plugin._bg_pending == {}
-        assert "VLM 返回空" in cap.text
+        assert "关键帧后台识别未产出结果" in cap.text, "失败必须留痕，不得静默"
+        assert "未返回内容" in cap.text, "桩无 reason 属性 → 应降级为笼统说法"
         await plugin.on_unload()
 
     async def test_task_logs_completion_with_elapsed(self, plugin):
@@ -2509,3 +2515,195 @@ class TestV116PerVideoDedup:
             f"投齐后被回收也不许打成 `: —`（真机 19:36:45 的原缺陷）: {line2}")
         assert "已回收" in line2, f"应说明队列已清空: {line2}"
         await plugin.on_unload()
+
+
+# ══════════════════════════════════════════════════════════════
+# v1.0.18：关键帧失败原因必须报真话（超时 ≠ 返回空）
+# ══════════════════════════════════════════════════════════════
+
+class TestV118VisionFailureReason:
+    """真机 19:55:13 复盘（v1.0.18）：RPC 超时被误报成「VLM 返回空」。
+
+    实测日志两行挨着出现：
+
+        [WARNING] 关键帧识别失败: [E_TIMEOUT] 请求 cap.call 超时 (85000ms)
+        [INFO]    关键帧后台识别未产出结果（VLM 返回空，耗时 85.5s）: BV1ezKf6GEqx
+
+    第二行是**谎报**：第一行已说清是"cap.call 超时 85000ms"，第二行却写成
+    "VLM 返回空"。根因是**双层超时**的顺序——`frame_vision._call_llm` 是
+    `wait_for(90s)` 包 `call_capability(..., timeout_ms=85000)`：
+
+    | 触发的超时 | 抛出的异常 | 是否 `asyncio.TimeoutError` |
+    |---|---|---|
+    | 外层 `wait_for(90s)` | `asyncio.TimeoutError` | ✅ |
+    | **内层 RPC 85000ms**（真机走的就是这条） | SDK 的 `RPCError`（文本 `[E_TIMEOUT] …`） | ❌ |
+
+    内层**先于**外层触发 ⇒ 走的是通用 `except Exception` 分支，被吞成
+    "识别失败"；调用方拿到 `None` 又一概说成"VLM 返回空"。后果：把排查方向
+    从"调大超时 / 换更快模型"带偏到"改提示词 / 换模型"。
+
+    修复两处：① `frame_vision._is_timeout()` 精确认超时（含 `RPCError` 形态），
+    `FrameVisionManager.last_failure_reason` 记真原因；② `plugin` 日志改读真原因，
+    并做 `getattr` 兼容降级（测试桩无该属性也不许抛）。
+    """
+
+    SID = "0123456789abcdef0123456789abcdef"
+
+    def _bind(self, plugin, host=None):
+        host = host or FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return host
+
+    @staticmethod
+    def _msg(session_id):
+        return {"session_id": session_id,
+                "message_info": {"group_info": {"group_id": 1},
+                                 "user_info": {"user_id": 456}}}
+
+    # ---------- ① _is_timeout 必须认得出「内层 RPC 超时」 ----------
+
+    def test_is_timeout_recognizes_inner_rpc_timeout(self):
+        """`RPCError` 形态（文本含 `E_TIMEOUT` / "超时"）必须判为超时。
+
+        真机原文：`[E_TIMEOUT] 请求 cap.call 超时 (85000ms)`。它**不是**
+        `asyncio.TimeoutError`，只靠 isinstance 会漏判。
+        """
+        from frame_vision import _is_timeout
+        inner = RuntimeError("[E_TIMEOUT] 请求 cap.call 超时 (85000ms)")
+        assert _is_timeout(inner) is True, "内层 RPC 超时被误判为非超时"
+
+    def test_is_timeout_covers_standard_and_named_timeouts(self):
+        from frame_vision import _is_timeout
+        assert _is_timeout(asyncio.TimeoutError()) is True
+        assert _is_timeout(TimeoutError()) is True
+
+        class SomeTimeoutError(Exception):
+            pass
+
+        assert _is_timeout(SomeTimeoutError("boom")) is True, "类名含 timeout 也要认"
+        assert _is_timeout(RuntimeError("operation timeout")) is True
+
+    def test_is_timeout_excludes_genuine_errors(self):
+        """真·异常不得被吞成超时（否则又丢真原因）。"""
+        from frame_vision import _is_timeout
+        assert _is_timeout(ValueError("bad json")) is False
+        assert _is_timeout(RuntimeError("能力未声明: llm.generate")) is False
+        assert _is_timeout(KeyError("missing")) is False
+
+    # ---------- ② 管理器把真原因记进 last_failure_reason ----------
+
+    async def test_describe_frames_rpc_timeout_records_reason(self, plugin):
+        """内层 RPC 超时 → reason 含"超时"，且日志不再说"返回空"。"""
+
+        class TimeoutHost(FakeHost):
+            async def rpc_call(self, method, plugin_id="", payload=None, **kw):
+                cap = (payload or {}).get("capability") or method
+                if cap == "llm.generate":
+                    # 复刻 SDK 内层 RPC 超时的真实异常形态
+                    raise RuntimeError("[E_TIMEOUT] 请求 cap.call 超时 (85000ms)")
+                return await super().rpc_call(method, plugin_id, payload, **kw)
+
+        self._bind(plugin, TimeoutHost(plugin_id=PLUGIN_ID))
+        await plugin.on_load()          # 建真正的 FrameVisionManager
+        mgr = plugin._vision
+        with _LogCapture(plugin) as cap:
+            out = await mgr._describe_frames([b"\xff\xd8\xff\xe0fake"], 120)
+        assert out is None
+        assert "超时" in mgr.last_failure_reason, (
+            f"超时原因必须落进 last_failure_reason: {mgr.last_failure_reason!r}")
+        assert "85000" in mgr.last_failure_reason, (
+            f"reason 应点明是哪一层的超时: {mgr.last_failure_reason!r}")
+        assert "返回空" not in mgr.last_failure_reason, "超时不得说成返回空"
+        assert "VLM 返回空" not in cap.text
+        assert "关键帧识别超时（RPC 85000ms）" in cap.text, "超时要有专门的告警文案"
+        await plugin.on_unload()
+
+    async def test_empty_vlm_text_still_reported_as_empty(self, plugin):
+        """反向锁定：真·空文本仍要报"空"，别被这次修复带偏成"超时"。"""
+        host = FakeHost(plugin_id=PLUGIN_ID,
+                        returns={"llm.generate": {"success": True, "response": "   "}})
+        self._bind(plugin, host)
+        await plugin.on_load()
+        mgr = plugin._vision
+        out = await mgr._describe_frames([b"fake"], 120)
+        assert out is None
+        assert "空文本" in mgr.last_failure_reason, (
+            f"真·空文本要照实报空: {mgr.last_failure_reason!r}")
+        assert "超时" not in mgr.last_failure_reason
+        await plugin.on_unload()
+
+    # ---------- ③ 插件后台日志读真原因（真机 19:55:13 的那一行） ----------
+
+    async def test_background_log_uses_real_reason_not_empty(self, plugin):
+        """后台任务失败时，日志必须报真原因，不得再写死"VLM 返回空"。"""
+        self._bind(plugin)
+        await plugin.on_load()
+
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+
+        class FakeVision:
+            last_failure_reason = "帧描述超时（RPC 85000ms 内未返回）"
+
+            async def analyze(self, info, shot, client, urls):
+                return None
+
+        plugin._vision = FakeVision()
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1ezKf6GEqx"), self._msg(self.SID))
+        assert "关键帧后台识别未产出结果（帧描述超时（RPC 85000ms 内未返回）" in cap.text, (
+            f"必须报真实原因（真机 19:55:13 的缺陷）: {cap.text}")
+        assert "VLM 返回空" not in cap.text, "超时绝不能再被写成「返回空」"
+        assert plugin._bg_pending.get(self.SID) in (None, []), "失败不该入队"
+        await plugin.on_unload()
+
+    async def test_failure_reason_getattr_fallback(self, plugin):
+        """测试桩/旧实现没有 `last_failure_reason` → 降级为笼统说法，绝不抛。"""
+
+        class FakeVision:                       # 故意不带该属性
+            async def analyze(self, info, shot, client, urls):
+                return None
+
+        plugin._vision = FakeVision()
+        assert plugin._vision_failure_reason() == "未返回内容"
+
+        plugin._vision = None
+        assert plugin._vision_failure_reason() == "未返回内容", "无视觉组件也要降级不抛"
+
+    # ---------- ④ 纪律性用例：守住日志不再写死"返回空" ----------
+
+    def test_source_logs_reason_variable_not_hardcoded(self, plugin):
+        """源码级守卫：后台失败的日志必须引用 `reason`，不得写死"返回空"。
+
+        真机教训：写死文案会把"超时"这类真原因盖掉，排查方向被带偏。
+        注意这里只查**日志文案**，不查注释/文档串（v1.0.18 的说明性注释里会
+        引用旧字样"VLM 返回空"作对比，那种出现是正当的）。
+        """
+        import inspect
+        src = inspect.getsource(type(plugin)._bg_frame_vision_task)
+        assert "关键帧后台识别未产出结果（{reason}" in src, \
+            "失败原因必须经 `reason` 变量插值"
+        assert "未产出结果（VLM 返回空" not in src, \
+            "不得再把「VLM 返回空」写死进日志文案"
+
+    def test_frame_vision_records_reason_on_every_failure_branch(self):
+        """源码级守卫：`analyze`/`_describe_frames`/`_summarize` 的失败出口
+        都要落 `last_failure_reason`，避免又出现"有失败但没原因"的盲区。
+        """
+        import inspect
+        from frame_vision import FrameVisionManager
+        for meth in ("analyze", "_describe_frames", "_summarize"):
+            src = inspect.getsource(getattr(FrameVisionManager, meth))
+            assert "last_failure_reason" in src, f"{meth} 的失败出口未记原因"

@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.17。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.18。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -272,7 +272,71 @@ planner hook 贴着**轮次开始**触发（19:33:52 开始第 2 轮 → 轮内 
   （注入日志必须报出实际投递项）；另有 2 条 v1.0.12 时代前提过时的用例就地改写）；
   smoke PASS（command1/tool1/hook_handler3）、check_plugin PASS37 WARN4 FAIL0。
 
-## v1.0.15 修复：注入链路诊断（把"死局"变成可定位）
+## v1.0.18 修复：关键帧失败原因必须报真话（超时 ≠ 「VLM 返回空」）
+
+- **真机 19:51 复盘**（泛中术电台节目 FMInfinity，两个视频 `BV1W9DUBME3W` /
+  `BV1ezKf6GEqx`）。这个窗口一次跑出**两条独立结论**：
+
+### 结论一：多视频注入确实可用（v1.0.16 修复确认 + v1.0.17 日志修正生效）
+
+```
+19:52:12 视频解析命中 L2 视频帧: BV1W9DUBME3W
+19:52:25 关键帧总结已入待注入队列（会话 b23:ma6Fd0j…；实例 0x25131dcef00）: BV1W9DUBME3W
+19:54:56 关键帧总结已注入planner上下文（items，回传完整 kwargs 8 键）: BV1W9DUBME3W
+```
+
+尾部是**正确的视频 id**（不是 v1.0.17 之前的 `—`），说明日志修正生效；同一会话里
+另一条视频也在同一窗口正常走完 L2 → 入队链路 ⇒ **"同一会话连续两个视频都注入"
+这个 v1.0.16 待验证项，观测上成立**。
+
+> 旁证：队列实例 id 从 19:33 的 `0x273a5b4fce0` 变成 `0x25131dcef00`
+> ⇒ 用户在这两个窗口之间**完整重启过 MaiBot**（这也解释了 19:33 片段里探针"不在场"：
+> 探针在更早的轮次已打过，重启后重新计"首次"）。
+
+### 结论二（本版修复）：`BV1ezKf6GEqx` 的**超时**被误报成「VLM 返回空」
+
+```
+19:55:13 [WARNING] 关键帧识别失败: [E_TIMEOUT] 请求 cap.call 超时 (85000ms)
+19:55:13 [INFO]    关键帧后台识别未产出结果（VLM 返回空，耗时 85.5s）: BV1ezKf6GEqx
+```
+
+第二行是**谎报**。第一行已经说清"cap.call 超时 85000ms"，第二行却写成"返回空"。
+
+### 根因：双层超时的**触发顺序**
+
+`frame_vision._call_llm` 是 `wait_for(90s)` 包 `call_capability(..., timeout_ms=85000)`：
+
+| 谁先超时 | 抛出的异常 | 是否 `asyncio.TimeoutError` |
+|---|---|---|
+| 外层 `wait_for(VISION_TIMEOUT_SEC=90)` | `asyncio.TimeoutError` | ✅ |
+| **内层 RPC `VISION_RPC_TIMEOUT_MS=85000`**（真机走的就是这条） | SDK 的 `RPCError`，文本 `[E_TIMEOUT] 请求 cap.call 超时 (85000ms)` | ❌ |
+
+内层 **85s 先于**外层 90s 触发 ⇒ 走的是通用 `except Exception` 分支，被吞成
+"识别失败"；调用方拿到 `None` 后面又**一概**说成"VLM 返回空"。后果是把排查方向
+从"调大超时 / 换更快模型"带偏到"改提示词 / 换模型"。
+
+### 本版改动
+
+| # | 位置 | 改动 |
+|---|---|---|
+| ① | `frame_vision._is_timeout(exc)` | 新增：认 `asyncio.TimeoutError`/`TimeoutError`、类名含 `timeout`、以及**文本含** `timeout`/`e_timeout`/`超时`（覆盖 `RPCError` 形态） |
+| ② | `FrameVisionManager.last_failure_reason` | 新增字段；`analyze()` 开头复位，**每个失败出口**都落精确原因（无雪碧图/下载失败/切帧异常/未配置/超时/空文本…） |
+| ③ | `_describe_frames` / `_summarize` 的 `except Exception` | 用 `_is_timeout(e)` 分流：超时报 `帧描述超时（RPC 85000ms 内未返回）`，其余报 `帧描述异常: {e}` |
+| ④ | `plugin._vision_failure_reason()` | 新增：读管理器的 `last_failure_reason`；**`getattr` 兼容降级** —— 测试桩/旧实现无该属性时退回 `未返回内容`，绝不因取原因而抛 |
+| ⑤ | 后台任务 + 主解析路径的失败日志 | 由写死「VLM 返回空」改为插入真实 `reason` |
+
+修复后同类超时应当看到：
+
+```
+关键帧后台识别未产出结果（帧描述超时（RPC 85000ms 内未返回），耗时 85.5s）: BV1ezKf6GEqx
+```
+
+- 门禁：pytest **128/128**（`TestV118VisionFailureReason` 新增 9 条：
+  `_is_timeout` 三分支（内层 RPC / 标准超时 / 真异常排除）、管理器超时落 reason、
+  真·空文本仍报空（反向锁定）、后台日志读真原因、`getattr` 降级、两条源码级守卫）；
+  smoke PASS（command1/tool1/hook_handler3）、check_plugin PASS37 WARN4 FAIL0。
+
+
 
 - **真机 17:20 复盘**（v1.0.14 首次实跑）：这是 v1.0.12 以来**第一次干净的验证窗口** ——
   `关键帧总结已入待注入队列` 在 **17:20:22**，而第 1 轮 planner 到 **17:20:35**
