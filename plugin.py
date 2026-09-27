@@ -876,6 +876,7 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
             f"关键帧总结已注入{channel}上下文（{'/'.join(changed)}，"
             f"回传完整 kwargs {len(base)} 键）: {'/'.join(ids) or '—'}")
         return base
+
     @HookHandler(
         "maisaka.planner.before_request",
         name="inject_planner_frame_summary",
