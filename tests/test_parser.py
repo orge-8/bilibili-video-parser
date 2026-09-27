@@ -1212,13 +1212,24 @@ class TestV112ContextInject:
         await plugin.on_unload()
 
     async def test_idempotent_when_marker_present(self, plugin):
-        """items 里已含 marker 时不重复注入（重试场景）。"""
+        """items 里已含**本视频**的 marker 时不重复注入（重试场景）。
+
+        v1.0.16：判重由"单一全局 marker"改为"逐视频 marker"——只有**同一视频**
+        的总结已在上下文里才跳过；别的视频的 marker 不得压掉当前视频
+        （核心回归见 `TestV116PerVideoDedup.test_other_video_marker_does_not_suppress`）。
+        队列里的视频是 `BV1xx411c7XZ`，故此处 marker 必须带**同一个** video_id
+        才会命中判重；旧用例写的是 `[B站关键帧总结·旧]`（无匹配 video_id），
+        在新语义下本就该注入，属于**用例前提过时**而非功能缺陷。
+        """
         await self._queue_one(plugin)
         items = [{"item_type": "SystemMessageItem", "meta": {},
-                  "parts": [{"type": "text", "text": "[B站关键帧总结·旧]"}]}]
-        result = await plugin.inject_planner_frame_summary(
-            session_id="stream-1", item_schema_version=1, items=items)
+                  "parts": [{"type": "text",
+                             "text": "[B站关键帧总结·BV1xx411c7XZ·旧的]"}]}]
+        with _LogCapture(plugin) as cap:
+            result = await plugin.inject_planner_frame_summary(
+                session_id="stream-1", item_schema_version=1, items=items)
         assert result == {"action": "continue"}   # 未改写
+        assert "已在上下文中" in cap.text, "判重命中必须留日志，不得静默（v1.0.15 教训）"
         await plugin.on_unload()
 
     async def test_inject_limit_then_expires(self, plugin):
@@ -1596,29 +1607,37 @@ class TestV113BackgroundObservability:
         await plugin.on_unload()
 
     async def test_marker_check_does_not_burn_inject_count(self, plugin):
-        """载荷已含 marker 时不得消耗通道配额（重试场景）。
+        """载荷已含**本视频**的 marker 时不得改写载荷，且不挤占 replyer 的机会。
 
         v1.0.12 是"先取用后判重"，重试会把配额白烧掉，导致 replyer 拿不到内容。
+        v1.0.16 起"已在上下文"会被记为**已投递**（内容确实进了模型上下文），
+        但通道登记是 set 语义、天然幂等，所以真正要守的不变量是：
+        **planner 反复重试不会占掉 replyer 的那一格**。
         """
         self._bind_host(plugin)
         await plugin.on_load()
         self._stub(plugin)
         await plugin._bg_frame_vision_task(
             VideoTarget("BV1xx411c7XZ"), self._msg())
-        assert plugin._bg_pending["stream-1"][0]["injected"] == 0
+        entry = plugin._bg_pending["stream-1"][0]
+        assert entry["injected"] == 0
+        # 模拟"本视频的总结已在本轮上下文里"（重试场景）
         items = [{"item_type": "SystemMessageItem", "meta": {},
-                  "parts": [{"type": "text", "text": "[B站关键帧总结·旧]"}]}]
-        r = await plugin.inject_planner_frame_summary(
-            session_id="stream-1", item_schema_version=1, items=items)
-        assert r == {"action": "continue"}
-        assert plugin._bg_pending["stream-1"][0]["injected"] == 0, \
-            "判重应在取用之前，重试不得白烧通道配额"
-        assert not plugin._bg_pending["stream-1"][0]["channels"]
-        # 去掉 marker 后仍可正常注入
-        r2 = await plugin.inject_planner_frame_summary(
+                  "parts": [{"type": "text",
+                             "text": "[B站关键帧总结·BV1xx411c7XZ·某长视频]"}]}]
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                session_id="stream-1", item_schema_version=1, items=items)
+        assert r == {"action": "continue"}, "已在上下文 → 不改写载荷"
+        # 必须有日志：判重不得是静默出口（v1.0.16）
+        assert "已在上下文中" in cap.text
+        assert entry["channels"] == {"planner"}, "只登记当前通道"
+        # 关键不变量：planner 的重试没有占掉 replyer 的机会
+        r2 = await plugin.inject_replyer_frame_summary(
             session_id="stream-1", item_schema_version=1, items=[])
-        assert r2.get("modified_kwargs")
-        assert plugin._bg_pending["stream-1"][0]["channels"] == {"planner"}
+        assert r2.get("modified_kwargs"), "replyer 仍须拿到这一格"
+        # 两通道都投过 → 回收
+        assert plugin._bg_pending.get("stream-1") in (None, [])
         await plugin.on_unload()
 
     async def test_planner_and_replyer_both_get_one_turn(self, plugin):
@@ -1972,6 +1991,16 @@ class TestV115InjectDiagnostics:
         await plugin._bg_frame_vision_task(
             VideoTarget("BV1xx411c7XZ"), self._msg(session_id or self.SID))
 
+    @staticmethod
+    def _bg_enqueued_at(plugin, session_id=None):
+        """该会话最近一次入队时间（诊断痕迹，v1.0.16 起只按时间裁剪）。"""
+        return plugin._bg_enqueued.get(session_id or TestV115InjectDiagnostics.SID, 0.0)
+
+    @staticmethod
+    def _bg_served_at(plugin, session_id=None):
+        """该会话最近一次"队列被正常清空"的时间（v1.0.16 新增）。"""
+        return plugin._bg_served.get(session_id or TestV115InjectDiagnostics.SID, 0.0)
+
     # ---------- ① hook 到底有没有执行：首次探针 ----------
 
     async def test_probe_fires_once_per_channel(self, plugin):
@@ -2036,7 +2065,11 @@ class TestV115InjectDiagnostics:
         await plugin.on_unload()
 
     async def test_normal_recycle_clears_trace(self, plugin):
-        """两通道各投一次后正常回收 → 痕迹同步清掉，后续轮次不得误报。"""
+        """两通道各投一次后正常回收 → 记录"正常结束"，后续轮次不得误报。
+
+        v1.0.16：痕迹清理方式变了 —— `_bg_enqueued` **保留**（它是证据），
+        改用 `_bg_served` 记录"正常结束"。判据是 served 时间不早于入队时间。
+        """
         self._bind_host(plugin)
         await self._queue_one(plugin)
         await plugin.inject_planner_frame_summary(
@@ -2044,8 +2077,8 @@ class TestV115InjectDiagnostics:
         await plugin.inject_replyer_frame_summary(
             **self._replyer_kwargs(self.SID))
         assert self.SID not in plugin._bg_pending
-        assert self.SID not in plugin._bg_enqueued, \
-            "正常回收若留下痕迹，下一轮就会误报'未命中'（假阳性）"
+        assert self._bg_served_at(plugin) >= self._bg_enqueued_at(plugin), \
+            "正常回收必须留下'正常结束'记录，否则下一轮会误报'未命中'（假阳性）"
         with _LogCapture(plugin) as cap:
             await plugin.inject_planner_frame_summary(
                 **self._planner_kwargs(self.SID))
@@ -2155,8 +2188,231 @@ class TestV115InjectDiagnostics:
         await plugin.on_load()
         plugin._probed_channels.add("planner")
         plugin._bg_enqueued["s"] = 1.0
+        plugin._bg_served["s"] = 2.0
         plugin._diag_last["planner:s"] = 1.0
         await plugin.on_unload()
         assert plugin._probed_channels == set()
         assert plugin._bg_enqueued == {}
+        assert plugin._bg_served == {}
         assert plugin._diag_last == {}
+
+
+class TestV116PerVideoDedup:
+    """真机 17:35 复盘（v1.0.16）：三联对账**全部通过**，却依然不注入。
+
+    记录事实：`关键帧注入探针：planner hook 首次触发…session_id='79588bdc…'，
+    实例 0x260d5c9fbc0`（17:35:33）与 `关键帧注入探针：replyer hook 首次触发…`
+    （17:36:21）都出现，且与 `关键帧总结已入待注入队列（会话 79588bdc…；
+    实例 0x260d5c9fbc0）`（17:35:36）的**会话键与实例 id 逐字一致**：
+
+    | 设计内根因 | 证据 | 结论 |
+    |---|---|---|
+    | ① hook 没执行 | 探针出现 | 排除 |
+    | ② 两侧会话键不同源 | 键逐字一致 | 排除 |
+    | ③ 插件重载清空队列 | 实例 id 一致 | 排除 |
+
+    三种全排除、又没有未命中告警 ⇒ 逐条排查后只剩一个**完全静默**的出口：
+    判重。而当时的判重用的是**单一全局 marker** —— 一旦某次注入成功、该 marker
+    随上下文留存，之后**每个**视频都会被判成"已注入过"而永久静默跳过。
+
+    本版把判重改为**逐视频**（`[B站关键帧总结·{video_id}`），并让命中判重
+    **有日志、按已投递处理**；同时补掉诊断自身的静默盲区（`_bg_enqueued` 不再
+    随队列删除联动清理）。要求：`_inject_pending` 内**再无静默 return**。
+    """
+
+    SID = "0123456789abcdef0123456789abcdef"
+
+    def _bind_host(self, plugin):
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return host
+
+    def _stub(self, plugin, vision_text="关键帧内容"):
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                return vision_text
+
+        plugin._vision = FakeVision()
+
+    @staticmethod
+    def _msg(session_id):
+        return {"session_id": session_id,
+                "message_info": {"group_info": {"group_id": 1},
+                                 "user_info": {"user_id": 456}}}
+
+    @staticmethod
+    def _kwargs(session_id):
+        """真机 17:35:33 / 17:36:21 实测字段（含真实 session_id 形态）。"""
+        return {
+            "hook_name": "maisaka.planner.before_request",
+            "session_id": session_id, "item_schema_version": 1,
+            "items": [{"item_type": "UserMessageItem", "meta": {}, "parts": []}],
+            "tool_definitions": [{"name": "reply"}, {"name": "skip"}],
+            "built_message_count": 29, "selected_history_count": 12,
+            "selection_reason": "recent",
+        }
+
+    @staticmethod
+    def _ctx_items_with(marker_text):
+        return [{"item_type": "SystemMessageItem", "meta": {},
+                 "parts": [{"type": "text", "text": marker_text}]}]
+
+    async def _queue(self, plugin, bvid="BV1JThU6DE9X"):
+        await plugin.on_load()
+        self._stub(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget(bvid), self._msg(self.SID))
+
+    # ---------- 核心回归：旧视频的 marker 不得压掉新视频 ----------
+
+    async def test_other_video_marker_does_not_suppress(self, plugin):
+        """**这是 v1.0.16 要修的那个 bug**：上下文里已有"别的视频"的总结时，
+        当前视频仍必须正常注入（旧版用全局 marker 会永久跳过）。"""
+        self._bind_host(plugin)
+        await self._queue(plugin, bvid="BV1JThU6DE9X")
+        items = self._ctx_items_with("[B站关键帧总结·BV1Bjg364EX1·旧的夏天]")
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                **{**self._kwargs(self.SID), "items": items})
+        assert r.get("modified_kwargs"), "别的视频的 marker 不该压掉本视频"
+        assert len(r["modified_kwargs"]["items"]) == 2
+        injected = r["modified_kwargs"]["items"][-1]["parts"][0]["text"]
+        assert "BV1JThU6DE9X" in injected, "注入文本要带稳定键，便于逐视频判重"
+        assert "关键帧内容" in injected
+        assert "已在上下文中" not in cap.text
+        await plugin.on_unload()
+
+    async def test_same_video_marker_skips_with_log(self, plugin):
+        """本视频已在上下文 → 跳过重复注入，但**必须留日志**且记为已投递。"""
+        self._bind_host(plugin)
+        await self._queue(plugin, bvid="BV1JThU6DE9X")
+        items = self._ctx_items_with("[B站关键帧总结·BV1JThU6DE9X·旧的]")
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                **{**self._kwargs(self.SID), "items": items})
+        assert r == {"action": "continue"}
+        assert "已在上下文中" in cap.text, "判重不得是静默出口（v1.0.15 的教训）"
+        assert "BV1JThU6DE9X" in cap.text
+        entry = plugin._bg_pending[self.SID][0]
+        assert entry["channels"] == {"planner"}, "内容确已在上下文 → 按已投递处理"
+        await plugin.on_unload()
+
+    async def test_persisted_marker_repeated_rounds_stay_quiet(self, plugin):
+        """marker 长期留在上下文时，重复轮次不得刷屏（只提示一次就收敛）。"""
+        self._bind_host(plugin)
+        await self._queue(plugin, bvid="BV1JThU6DE9X")
+        items = self._ctx_items_with("[B站关键帧总结·BV1JThU6DE9X·旧的]")
+        with _LogCapture(plugin) as cap:
+            for _ in range(3):
+                await plugin.inject_planner_frame_summary(
+                    **{**self._kwargs(self.SID), "items": items})
+        n = sum("已在上下文中" in r.getMessage() for r in cap.records)
+        assert n == 1, f"同一 (通道, 视频) 只该提示一次，实际 {n} 次"
+        await plugin.on_unload()
+
+    async def test_enqueued_item_still_injectable_after_skipped_probe(self, plugin):
+        """端到端复刻 17:35 时间线：planner 空队列先行 → replyer 必须注入。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        # 17:35:33 planner hook：**入队之前**触发，队列还是空的 → 静默（正常）
+        r1 = await plugin.inject_planner_frame_summary(
+            **{**self._kwargs(self.SID), "items": []})
+        assert r1 == {"action": "continue"}
+        # 17:35:36 后台任务入队（真机距 planner hook 3s）
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1JThU6DE9X"), self._msg(self.SID))
+        assert plugin._bg_pending.get(self.SID)
+        # 17:36:21 replyer hook：队列已就绪 45s → 必须注入
+        with _LogCapture(plugin) as cap:
+            r2 = await plugin.inject_replyer_frame_summary(
+                **{**self._kwargs(self.SID), "items": []})
+        assert r2.get("modified_kwargs"), "队列已就绪却没注入 = v1.0.15 的死局"
+        assert "关键帧总结已注入replyer上下文" in cap.text
+        assert "关键帧注入未命中" not in cap.text
+        await plugin.on_unload()
+
+    # ---------- 诊断盲区必须被补掉 ----------
+
+    async def test_queue_lost_after_enqueue_always_warns(self, plugin):
+        """曾入队 + 队列没了 + 无"正常结束"记录 → **必然告警**（v1.0.15 会静默）。"""
+        self._bind_host(plugin)
+        await self._queue(plugin)
+        assert self.SID in plugin._bg_enqueued
+        plugin._bg_pending.pop(self.SID, None)     # 模拟队列被清空
+        plugin._bg_pending.clear()
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._kwargs(self.SID))
+        assert "关键帧注入未命中" in cap.text
+        assert "也没有正常结束记录" in cap.text
+        assert self.SID in cap.text and hex(id(plugin)) in cap.text
+        await plugin.on_unload()
+
+    async def test_served_record_keeps_quiet(self, plugin):
+        """有"正常结束"记录 → 安静（不得把正常回收报成异常）。"""
+        self._bind_host(plugin)
+        await self._queue(plugin)
+        await plugin.inject_planner_frame_summary(**self._kwargs(self.SID))
+        await plugin.inject_replyer_frame_summary(**self._kwargs(self.SID))
+        assert self.SID not in plugin._bg_pending
+        assert self.SID in plugin._bg_served
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(**self._kwargs(self.SID))
+        assert "关键帧注入未命中" not in cap.text
+        await plugin.on_unload()
+
+    async def test_multi_video_queue_injects_both(self, plugin):
+        """队列里多条（不同视频）时一并注入，且各自带自己的稳定键。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        for bvid in ("BV1JThU6DE9X", "BV1Bjg364EX1"):
+            await plugin._bg_frame_vision_task(
+                VideoTarget(bvid), self._msg(self.SID))
+        r = await plugin.inject_planner_frame_summary(**self._kwargs(self.SID))
+        injected = r["modified_kwargs"]["items"][-1]["parts"][0]["text"]
+        assert "BV1JThU6DE9X" in injected and "BV1Bjg364EX1" in injected
+        await plugin.on_unload()
+
+    async def test_partial_presence_injects_only_missing(self, plugin):
+        """队列两条、上下文里已有其中一条 → 只注入缺的那条（不重复、不漏）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        for bvid in ("BV1JThU6DE9X", "BV1Bjg364EX1"):
+            await plugin._bg_frame_vision_task(
+                VideoTarget(bvid), self._msg(self.SID))
+        items = self._ctx_items_with("[B站关键帧总结·BV1Bjg364EX1·旧的]")
+        r = await plugin.inject_planner_frame_summary(
+            **{**self._kwargs(self.SID), "items": items})
+        injected = r["modified_kwargs"]["items"][-1]["parts"][0]["text"]
+        assert "BV1JThU6DE9X" in injected, "缺的那条要注入"
+        assert "BV1Bjg364EX1" not in injected, "已在上下文的那条不重复注入"
+        await plugin.on_unload()
+
+    async def test_marker_branch_is_observable(self, plugin):
+        """纪律性用例：守住 v1.0.16 的修复不被回退 —— 判重分支必须留日志。
+
+        真机教训：判重一旦是静默 `return {}`，"三联对账全部通过却查不到原因"
+        就会重演。这条用源码检查守住（行为用例在
+        `test_same_video_marker_skips_with_log` 里另有一份）。
+        """
+        import inspect
+        src = inspect.getsource(type(plugin)._inject_pending)
+        assert "已在上下文中" in src, "判重命中必须有日志，不得静默"
+        assert "_diag_no_inject" in src, "未注入原因必须经统一诊断出口"
