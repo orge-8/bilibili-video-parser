@@ -109,6 +109,53 @@ pip install httpx pillow
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
 
+## 本地门禁（4 道）
+
+用 devkit venv 跑前三道；第四道必须用**真机 Host 自带的 Python**。
+
+| # | 命令 | 验的是什么 |
+|---|---|---|
+| ① | `python -m pytest tests/ -q` | 行为与回归（128 条，含源码级守卫） |
+| ② | `python tests/smoke_test.py` | fakehost 端到端：组件注册 + 命令/工具/hook 实际调用 |
+| ③ | `python <devkit>/check_plugin.py .` | manifest / 组件 / 依赖 / 命名规范静态检查 |
+| ④ | `<host>/python-env/python.exe tests/host_load_probe.py` | **真机宿主加载闸**（见下） |
+
+### 为什么需要 ④ `host_load_probe.py`
+
+`smoke_test.py` 用的是自建 fakehost，**走不到宿主的两道硬闸**：
+
+1. `ManifestValidator` 按 `host_version` 校验 `host_application.min/max_version`
+   —— Host 升级后 `max_version` 过低会直接被拒；
+2. `PluginLoader._validate_sdk_plugin_contract()` 要求 `on_load` / `on_unload` /
+   `on_config_update` **都被覆写**，且 `get_config_reload_subscriptions()` 可调用。
+
+这两道闸只有在真机 Host 上才跑得出来，所以本地 fakehost 永远是绿的。
+`host_load_probe.py` 直接 import 宿主 `src.plugin_runtime.runner.plugin_loader`，
+对本插件跑一遍 `discover_candidates()` + `load_candidate()`，再核对
+`instance.get_components()` 的组件计数，等于**部署前的真机级预演**。
+
+自动定位 Host 根目录（OneKey 的实例目录名不固定，脚本会兜底扫
+`%APPDATA%/MaiBotOneKeyDesktop/*/modules/MaiBot`），也可用位置参数或
+`MAIBOT_HOST_ROOT` 指定；找不到时**以退出码 0 跳过**（本地无实例不算失败）。
+
+退出码：`0` 通过/跳过、`2` 未发现插件、`3` 加载失败、`4` 组件数不符。
+只加载本插件，不触碰同目录其它插件。
+
+v1.0.18 实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）：
+
+```
+[host] version = 1.3.0
+[loaded] org.mai-mai.bilibili-video-parser v1.0.18 type=extension
+[loaded] capabilities = ['send.text', 'llm.generate', 'api.call']
+[components] {'COMMAND': 1, 'HOOK_HANDLER': 3, 'TOOL': 1}
+  [COMMAND] bili_parse  (handler=cmd_bili)
+  [HOOK_HANDLER] inject_planner_frame_summary
+  [HOOK_HANDLER] inject_replyer_frame_summary
+  [HOOK_HANDLER] bili_video_detect  (handler=on_incoming_message)
+  [TOOL] parse_bilibili_video
+[PASS] 宿主加载门禁通过：manifest 兼容 + SDK 契约 + 组件注册全部符合预期
+```
+
 ## v1.0.16 修复：逐视频判重（全局 marker 会永久压掉后续所有视频）
 
 - **真机 17:35 复盘**（v1.0.15 首次实跑，视频：洛天依壁纸·蝴蝶 `b23:u77MAgA` /
@@ -335,6 +382,22 @@ planner hook 贴着**轮次开始**触发（19:33:52 开始第 2 轮 → 轮内 
   `_is_timeout` 三分支（内层 RPC / 标准超时 / 真异常排除）、管理器超时落 reason、
   真·空文本仍报空（反向锁定）、后台日志读真原因、`getattr` 降级、两条源码级守卫）；
   smoke PASS（command1/tool1/hook_handler3）、check_plugin PASS37 WARN4 FAIL0。
+
+### 本机实例实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）
+
+在同一台机器上已装有闲置的 MaiBot 1.3.0 实例（OneKey 管理），用它做了**不依赖 QQ 登录**
+的宿主级自测：
+
+| 验证项 | 结果 |
+|---|---|
+| 整目录部署到 `plugins/bilibili-video-parser/` 后宿主启动 | 日志 `bilibili-video-parser v1.0.18 已加载`，纳入 `已加载=7` |
+| 真实 SDK **2.7.0**（开发环境是 2.8.1）上跑 pytest | **128/128 全绿** —— 无 SDK 版本漂移 regression |
+| `tests/host_load_probe.py`（真机官方 `PluginLoader`） | **PASS**：manifest 兼容 + SDK 契约 + `{'COMMAND': 1, 'HOOK_HANDLER': 3, 'TOOL': 1}` |
+| 同目录其它插件失败 | 3 个（`mettafy.bilibili-video-parser-maisaka` / `napcat-adapter` / `snowluma-adapter`），**均因 manifest 的 Host 上限过低**（1.0.0 / 1.1.99 < 1.3.0）被拒，与本插件无关 |
+
+> 该实例整段启动失败的原因不在本插件：同目录的适配器/第三方插件 manifest
+> `host_application.max_version` 低于 Host 1.3.0，Host 侧直接拒绝加载，
+> 早期初始化因此崩溃。给实例补装了宿主正式依赖 `prompt-toolkit>=3.0.52` 与 `pytest`。
 
 
 
