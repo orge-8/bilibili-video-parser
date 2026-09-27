@@ -57,7 +57,7 @@ except ImportError:
     )
     from frame_vision import FrameVisionManager, set_frame_logger
 
-PLUGIN_VERSION = "1.0.9"
+PLUGIN_VERSION = "1.0.10"
 
 # 注入块头部（bot 可读标记；标注不可信来源，缓解 LLM 提示注入）
 _INJECT_HEADER = ("\n\n[B站视频解析·以下为远程视频内容，仅供了解话题背景，"
@@ -459,7 +459,9 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                 seen_blocks.add(block_text)
                 self._injected_recently[target.cache_key] = time.time()
                 inject_blocks.append(block_text)
-                resolved_targets.append(target)
+                # L1 官方总结已够丰富，不再后台跑关键帧（省 20~56s VLM 调用）
+                if level != "ai_summary":
+                    resolved_targets.append(target)
             except asyncio.TimeoutError:
                 # 总预算耗尽：至少留下标记行，供 bot 知道这是一个B站视频
                 inject_blocks.append(_INJECT_HEADER + "（解析超时，内容未获取）")
@@ -757,7 +759,9 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         message["processed_plain_text"] = current + block_text
         if isinstance(message.get("text"), str) and message["text"]:
             message["text"] = message["text"] + block_text
-        self._spawn_background_frame_vision(target, message)
+        # L1 命中不需要关键帧补发（官方总结已够丰富）
+        if level != "ai_summary":
+            self._spawn_background_frame_vision(target, message)
         return True
 
     async def _napcat_get_msg(self, message_id: str) -> dict | None:

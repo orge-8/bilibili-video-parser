@@ -179,7 +179,13 @@ class FrameVisionManager:
             return None
         text = self._extract_text(result)
         if not text:
-            logger.warning("关键帧识别返回空文本")
+            # 1.3.0 响应形态可能变化，空文本时打原文结构辅助定位
+            try:
+                import json as _json
+                preview = _json.dumps(result, ensure_ascii=False, default=str)[:300]
+            except Exception:
+                preview = repr(result)[:300]
+            logger.warning(f"关键帧识别返回空文本，响应原文: {preview}")
             return None
         return text
 
@@ -204,11 +210,32 @@ class FrameVisionManager:
 
     @staticmethod
     def _extract_text(result) -> str | None:
-        """从 llm.generate 响应提取正文（兼容多种字段形态）。"""
+        """从 llm.generate 响应提取正文（兼容多种字段形态，递归一层）。"""
+        if isinstance(result, str) and result.strip():
+            return result.strip()
         if not isinstance(result, dict):
             return None
-        for key in ("text", "content", "result", "output"):
+        # Host 统一包装 {success, result}
+        if result.get("success") is True and isinstance(
+                result.get("result"), (dict, str)):
+            inner = FrameVisionManager._extract_text(result["result"])
+            if inner:
+                return inner
+        # OpenAI 风格 choices[0].message.content
+        choices = result.get("choices")
+        if isinstance(choices, list) and choices:
+            msg = choices[0].get("message") if isinstance(
+                choices[0], dict) else None
+            content = (msg or {}).get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+        for key in ("text", "content", "result", "output", "message",
+                    "response", "answer", "data"):
             val = result.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+            if isinstance(val, dict):
+                inner = FrameVisionManager._extract_text(val)
+                if inner:
+                    return inner
         return None

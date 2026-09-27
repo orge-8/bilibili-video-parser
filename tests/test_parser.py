@@ -1013,3 +1013,49 @@ class TestV109DedupAndBgResolve:
         await plugin.on_incoming_message(message=m2)
         assert m2["processed_plain_text"].count("时间窗验证") == 0
         await plugin.on_unload()
+
+
+# ── v1.0.10：_extract_text 形态兼容 + L1 命中跳过后台关键帧 ───
+
+class TestV110ExtractAndSkip:
+    def test_extract_text_shape_compat(self):
+        """宿主响应形态兼容：平铺/包装/choices/嵌套 dict/纯字符串。"""
+        ex = plugin_module.FrameVisionManager._extract_text
+        assert ex({"text": "A"}) == "A"
+        assert ex({"success": True, "result": {"text": "B"}}) == "B"
+        assert ex({"success": True, "result": "C"}) == "C"
+        assert ex({"choices": [{"message": {"content": "D"}}]}) == "D"
+        assert ex({"data": {"content": "E"}}) == "E"
+        assert ex("F") == "F"
+        assert ex({}) is None
+        assert ex({"text": "   "}) is None
+
+    async def test_l1_hit_skips_background_frame_vision(self, plugin):
+        """L1 官方总结命中时不孵化后台关键帧任务（内容已够丰富）。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "L1命中验证", "outline": []})
+        message = {
+            "message_id": "l1-skip-1",
+            "processed_plain_text": "https://b23.tv/AbCdEf9x",
+            "message_info": {"group_info": {"group_id": 1}, "user_info": {}},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert "L1命中验证" in message["processed_plain_text"]
+        assert len(plugin._bg_tasks) == 0  # L1 命中 → 不孵化
+        await plugin.on_unload()
+
+    async def test_l2_still_spawns_background(self, plugin):
+        """降级到 L2/L3 时仍孵化后台关键帧（回归保护）。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient()  # 无 conclusion → 降级 L2c 简介
+        message = {
+            "message_id": "l2-spawn-1",
+            "processed_plain_text": "https://b23.tv/AbCdEf9x",
+            "message_info": {"group_info": {"group_id": 1}, "user_info": {}},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert len(plugin._bg_tasks) == 1
+        await plugin.on_unload()

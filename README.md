@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.9。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.10。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,17 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.10 修复：VLM 空文本诊断 + L1 命中跳过关键帧
+
+- **真机 14:10 复盘**：L1 官方总结**首次真机命中**（v1.0.7 修复生效，注入带
+  `[AI总结]`+`[章节]`）；v1.0.9 三项修复全部验证通过（单注入、后台链路无 -400）。
+- **遗留**：后台关键帧 VLM 返回空文本（`_extract_text` 只认 4 个平铺键，
+  1.3.0 响应形态变化则提取不到）。修复：兼容 Host 包装 `{success,result}`、
+  OpenAI `choices[0].message.content`、嵌套 dict（result/output/message/
+  response/answer/data）与纯字符串；仍为空时打响应原文前 300 字符辅助定位。
+- **产品逻辑**：L1 官方总结命中时跳过后台关键帧补发（官方总结已够丰富，
+  省 20~56s VLM 调用）；仅 L2/L3 降级时补发。
 
 ## v1.0.9 修复：双注入真根因 + 后台任务 -400
 
