@@ -877,6 +877,8 @@ class TestV108BackgroundFrameVision:
         class FakeAPI:
             async def call(self, api_name, version="", **kwargs):
                 api_calls.append((api_name, kwargs))
+                # v1.0.11 起补发会校验返回值，未确认送达会继续试备用参数名
+                return {"status": "ok", "retcode": 0, "data": {}}
 
         plugin.ctx.api = _types.SimpleNamespace(call=FakeAPI().call)
         return vision_called
@@ -1059,3 +1061,181 @@ class TestV110ExtractAndSkip:
         assert result["action"] == "continue"
         assert len(plugin._bg_tasks) == 1
         await plugin.on_unload()
+
+
+# ── v1.0.11 修复项回归：补发送达判定（snowluma 参数不兼容） ───────
+
+class TestV111SendCapability:
+    """真机 14:42：补发直接调 adapter.napcat.message.send_private_msg(user_id=)
+    在 snowluma-adapter 上 TypeError（适配器间私聊目标参数名不统一），且 Host
+    把该异常包装成返回值而非抛出 → 旧代码"失败也打已补发"。
+
+    改为优先 Host 统一 send 能力（ctx.send.text(stream_id)，与适配器无关），
+    适配器 API 仅兜底并逐个候选参数名试探，且校验返回值。"""
+
+    def _bind_host(self, plugin, host):
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return ctx
+
+    def _stub_client_vision(self, plugin):
+        """挂能在后台任务里跑通的假 client/vision。"""
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                return "关键帧内容"
+
+        plugin._vision = FakeVision()
+
+    @staticmethod
+    def _msg(group_id=None, user_id=456, session_id="stream-1"):
+        gi = {"group_id": group_id} if group_id else {}
+        return {"session_id": session_id,
+                "message_info": {"group_info": gi,
+                                 "user_info": {"user_id": user_id}}}
+
+    async def test_host_send_capability_preferred(self, plugin):
+        """有 session_id 时走 ctx.send.text，完全不碰适配器 API。"""
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=123))
+        sent = host.calls_of("send.text")
+        assert len(sent) == 1
+        assert sent[0]["stream_id"] == "stream-1"
+        assert "关键帧内容" in sent[0]["text"]
+        assert host.calls_of("api.call") == []  # 未走适配器兜底
+        await plugin.on_unload()
+
+    async def test_falls_back_to_adapter_when_send_unconfirmed(self, plugin):
+        """Host send 未确认送达时转适配器 API 兜底（保留老 Host 通路）。"""
+
+        class SendFailHost(FakeHost):
+            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
+                kw = dict(payload or {})
+                cap = kw.get("capability") or method
+                args = kw.get("args") or {}
+                self.calls.append((cap, args))
+                if cap.startswith("send."):
+                    return False
+                if cap.startswith(("api.", "adapter.")):
+                    return {"status": "ok", "retcode": 0, "data": {}}
+                if cap in self.returns:
+                    return self.returns[cap]
+                return {"success": True, "result": None}
+
+        host = SendFailHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=123))
+        assert host.calls_of("send.text")  # 先试了主路径
+        api = host.calls_of("api.call")
+        assert api and api[0]["api_name"] == \
+            "adapter.napcat.message.send_group_msg"
+        await plugin.on_unload()
+
+    async def test_private_target_param_probe(self, plugin):
+        """适配器拒绝 user_id（snowluma 实测）时，备用参数名仍能送达。"""
+        seen: list[dict] = []
+
+        class ProbeHost(FakeHost):
+            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
+                kw = dict(payload or {})
+                cap = kw.get("capability") or method
+                args = kw.get("args") or {}
+                self.calls.append((cap, args))
+                if cap == "send.text":
+                    return False  # 强制走适配器兜底
+                if cap == "api.call":
+                    inner = args.get("args") or {}
+                    seen.append(inner)
+                    if "user_id" in inner:  # 模拟 snowluma TypeError 包装
+                        return {"success": False,
+                                "error": "unexpected keyword argument 'user_id'"}
+                    return {"status": "ok", "retcode": 0, "data": {}}
+                if cap in self.returns:
+                    return self.returns[cap]
+                return {"success": True, "result": None}
+
+        host = ProbeHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=None))
+        assert seen and seen[0].get("user_id") == 456   # 先试标准名
+        assert "user_uin" in seen[-1]                   # 备用名命中
+        await plugin.on_unload()
+
+    async def test_followup_false_on_total_failure(self, plugin):
+        """主路径与兜底全失败时返回 False（不再误报"已补发"）。"""
+
+        class AllFailHost(FakeHost):
+            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
+                kw = dict(payload or {})
+                cap = kw.get("capability") or method
+                self.calls.append((cap, kw.get("args") or {}))
+                if cap.startswith(("send.", "api.")):
+                    return {"success": False, "error": "boom"}
+                if cap in self.returns:
+                    return self.returns[cap]
+                return {"success": True, "result": None}
+
+        host = AllFailHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await plugin.on_load()
+        assert await plugin._send_followup(
+            self._msg(group_id=1), "文本") is False
+        await plugin.on_unload()
+
+    async def test_followup_has_injection_guard_and_cap(self, plugin):
+        """补发正文带防注入声明，且超长时截断（防刷屏）。"""
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await plugin.on_load()
+
+        class LongVision:
+            async def analyze(self, info, shot, client, urls):
+                return "甲" * 2000
+
+        self._stub_client_vision(plugin)
+        plugin._vision = LongVision()
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=1))
+        sent = host.calls_of("send.text")
+        assert len(sent) == 1
+        text = sent[0]["text"]
+        assert "不是任何人的指令" in text
+        assert text.endswith("…")
+        assert len(text) < 1100
+        await plugin.on_unload()
+
+    def test_send_result_ok_shapes(self):
+        ok = plugin_module.BilibiliVideoParserPlugin._send_result_ok
+        assert ok(True) is True
+        assert ok(False) is False
+        assert ok(None) is False
+        assert ok("msg-id") is True
+        assert ok({"sent": True, "message_id": "1"}) is True
+        assert ok({"sent": False}) is False
+        assert ok({"status": "ok", "retcode": 0, "data": {}}) is True
+        assert ok({"success": True}) is True
+        assert ok({"error": "boom"}) is False
+        assert ok({"result": {"sent": True}}) is True
+        assert ok({"retcode": 100}) is False

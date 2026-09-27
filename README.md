@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.10。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.11。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,32 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.11 修复：补发送达判定（适配器参数名不兼容 + 误报成功）
+
+- **真机 14:42 现象**：日志同时出现两条**互相矛盾**的行——
+  `插件 maibot-team.snowluma-adapter 组件 api_action_send_private_msg 执行异常:
+  TypeError: ... got an unexpected keyword argument 'user_id'`
+  紧接着 `关键帧后台总结已补发: b23:CG1s8f2`。即**消息实际没发出去，却打了成功日志**。
+- **根因两层**：
+  1. 旧代码硬编码 `adapter.napcat.message.send_private_msg(user_id=...)`。
+     该参数名是 napcat-adapter 的约定，**snowluma-adapter 不认**——适配器间
+     私聊目标参数名并不统一（`user_id`/`user_uin`/`qq`…）。
+  2. Host 把适配器组件的 TypeError **包装成返回值**（`{success:false,error:...}`）
+     而非抛出异常，旧代码 `await ...` 后无条件打"已补发"。
+- **修复**：
+  - **主路径改为 Host 统一 `send` 能力** `ctx.send.text(text, stream_id=...)`：
+    按**会话流 ID** 定位目标，由 Host 分派到当前适配器，**与适配器种类无关**，
+    不再猜参数名。stream 取 `message["session_id"]`。
+  - 适配器 API 降级为**老 Host 兜底**（无 `send` 能力时启用），且**逐个候选
+    参数名试探**：私聊 `user_id` → `user_uin` → `qq` → `target_id`，
+    群聊 `group_id` → `group_uin`，首个被接受即停。
+  - **返回值校验** `_send_result_ok`：兼容 `bool` / `{sent,message_id}` /
+    OneBot `{status:"ok",retcode:0}` / 错误包装 `{success:false,error}` /
+    `{result:{...}}` 一层嵌套。**未确认送达时打 warning 而非 info**，
+    杜绝"失败也报成功"。
+- **顺带加固**：补发正文（源自远程视频画面）加与注入块一致的**防注入声明**，
+  并按 900 字封顶，避免 VLM 长输出刷屏。
 
 ## v1.0.10 修复：VLM 空文本诊断 + L1 命中跳过关键帧
 
