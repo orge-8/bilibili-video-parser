@@ -19,6 +19,13 @@
 **每级跳过都留痕**（配置关/视觉管理器缺失/冷却/时长不足/雪碧图缺失/VLM 空）
 + 每级耗时，并用解析后的真实 video_id 统一日志与去重键。
 
+注入契约修正（v1.0.14）：真机 16:33 复盘 + 开发文档核对发现两处必须改——
+① `modified_kwargs` 是**完整替换**整个 kwargs（非增量合并），只回传改动键会让
+   planner 丢 `tool_definitions`、replyer 丢 `attempt`/`max_retries`/模型选择，
+   故改为回传完整 kwargs（在"替换"与"合并"两种语义下都正确）；
+② 回收判据从"全局注入次数上限"改为"planner/replyer **两个通道各投递一次**"——
+   全局计数会被**没有产出回复的规划轮次**白吃，导致真正成文的那次 replyer 拿不到。
+
 v1.0.1 安全加固：b23 短链解析改无 cookie 专用 client + 域名白名单逐跳跟随；
 字幕/雪碧图下载限 B 站媒体域 + 10MB 上限；异常消息脱敏（不回显重定向 URL）；
 注入块标注不可信来源（缓解 LLM 提示注入）。
@@ -65,7 +72,7 @@ except ImportError:
     )
     from frame_vision import FrameVisionManager, set_frame_logger
 
-PLUGIN_VERSION = "1.0.13"
+PLUGIN_VERSION = "1.0.14"
 
 # 注入块头部（bot 可读标记；标注不可信来源，缓解 LLM 提示注入）
 _INJECT_HEADER = ("\n\n[B站视频解析·以下为远程视频内容，仅供了解话题背景，"
@@ -516,8 +523,9 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
     _BG_COOLDOWN_SEC = 1800       # 同视频 30 分钟内只后台识别一次
     _BG_SUMMARY_MAX_CHARS = 900   # 总结正文长度上限（防上下文膨胀）
     _BG_PENDING_TTL_SEC = 900     # 待注入总结有效期（15 分钟，过期不再注入）
-    _BG_MAX_INJECT = 2            # 同一条总结最多注入次数（防后续多轮反复出现）
     _BG_MAX_PENDING_PER_SESSION = 3   # 单会话待注入队列上限（超出丢最旧）
+    # 允许投递的通道（各 1 次，两者都投过才回收）。顺序无关，仅作完整性判据。
+    _BG_INJECT_CHANNELS = ("planner", "replyer")
 
     def _spawn_background_frame_vision(self, target: VideoTarget,
                                        message: dict) -> None:
@@ -572,10 +580,28 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         ② 解析后按**真实 video_id** 做权威去重 —— b23 短码与 BV 链接指向
            同一视频时 cache_key 不同（`b23:xxx#p1` vs `bvxxx#p1`），只用原始
            target 去重会漏判，白跑一次 VLM。
+
+        v1.0.14：耗时要**分到每一级**。真机 16:33 实测总耗时 63.7s，但日志
+        只有总数，看不出是雪碧图慢还是 VLM 慢 —— 而"要不要调小 max_frames /
+        换个视觉模型"完全取决于这个分布。所以完成/失败日志都带分级耗时。
         """
         logger = self.ctx.logger
         t0 = time.monotonic()
+        t_stage = t0
         stage = "解析短链"
+        stage_ms: list[tuple[str, float]] = []
+
+        def _step(name: str) -> None:
+            """记录上一级的耗时并进入下一级。"""
+            nonlocal t_stage, stage
+            now_m = time.monotonic()
+            stage_ms.append((stage, now_m - t_stage))
+            t_stage = now_m
+            stage = name
+
+        def _timing() -> str:
+            return "/".join(f"{n} {ms:.1f}s" for n, ms in stage_ms)
+
         try:
             # 先解析短链（主循环收集的是原始 target，b23: 形态直接喂
             # view 接口会 -400，真机 13:52 实测）
@@ -588,31 +614,40 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
             # _spawn 里按原始 key 记的冷却拦不住，这里再拦一次
             if key != raw_key and \
                     now - self._bg_sent.get(key, 0.0) < self._BG_COOLDOWN_SEC:
+                _step("跳过")
                 logger.info(
-                    f"后台关键帧跳过：同视频近期已识别（另一链接形态）: {vid}")
+                    f"后台关键帧跳过：同视频近期已识别（另一链接形态，"
+                    f"耗时 {time.monotonic() - t0:.1f}s）: {vid}")
                 return
             self._bg_sent[key] = now
-            stage = "取视频信息"
+            _step("取视频信息")
             info = await self._client.get_video_info(real_target)
             min_dur = int(self.config.parse.min_video_duration_sec or 60)
             duration = int(info.get("duration") or 0)
             if duration < min_dur:
+                _step("跳过")
                 logger.info(
-                    f"后台关键帧跳过：时长 {duration}s < 门槛 {min_dur}s: {vid}")
+                    f"后台关键帧跳过：时长 {duration}s < 门槛 {min_dur}s"
+                    f"（耗时 {time.monotonic() - t0:.1f}s）: {vid}")
                 return
-            stage = "取雪碧图"
+            _step("取雪碧图")
             shot = await self._client.get_videoshot(info)
             if not shot:
+                _step("跳过")
                 logger.info(
-                    f"后台关键帧跳过：雪碧图未取到（无 cid 或接口受限）: {vid}")
+                    f"后台关键帧跳过：雪碧图未取到（无 cid 或接口受限）"
+                    f"（耗时 {time.monotonic() - t0:.1f}s）: {vid}")
                 return
-            stage = "VLM 识别"
+            _step("VLM 识别")
             summary = await self._vision.analyze(
                 info, shot, self._client, shot.get("image_urls") or [])
             if not summary:
-                logger.info(f"关键帧后台识别未产出结果（VLM 返回空）: {vid}")
+                _step("跳过")
+                logger.info(
+                    f"关键帧后台识别未产出结果（VLM 返回空，"
+                    f"耗时 {time.monotonic() - t0:.1f}s）: {vid}")
                 return
-            stage = "入队"
+            _step("入队")
             title = str(info.get("title") or "B站视频")
             # 总结源自远程视频画面，带防注入声明；长度封顶避免撑爆上下文
             body = summary if len(summary) <= self._BG_SUMMARY_MAX_CHARS \
@@ -620,14 +655,18 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
             # 传 real_target：队列与日志统一用真实 BV 号，与 L1/L2 的
             # `视频解析命中 …` 日志同键，可直接 grep 同一条视频
             self._queue_context_summary(message, real_target, title, body)
+            _step("完成")
             logger.info(
-                f"关键帧后台任务完成（耗时 {time.monotonic() - t0:.1f}s）: {vid}")
+                f"关键帧后台任务完成（耗时 {time.monotonic() - t0:.1f}s："
+                f"{_timing()}）: {vid}")
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning(
                 f"关键帧后台任务失败（阶段：{stage}，"
-                f"耗时 {time.monotonic() - t0:.1f}s）: {target.video_id}",
+                f"耗时 {time.monotonic() - t0:.1f}s"
+                + (f"；已完成 {_timing()}" if stage_ms else "")
+                + f"）: {target.video_id}",
                 exc_info=True)
 
     # ---------- 后台总结 → 上下文注入（v1.0.12：不发消息） ----------
@@ -658,6 +697,10 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         entries.append({
             "video_id": target.video_id, "title": title,
             "text": text, "ts": now, "injected": 0,
+            # 已投递过的通道集合（v1.0.14）：planner / replyer 各允许投递一次，
+            # 两者都投过才算"用完"。全局计数（v1.0.12/1.0.13）会被**没有产出
+            # 回复的规划轮次**白吃配额，导致真正成文的那次 replyer 反而拿不到。
+            "channels": set(),
         })
         # 单会话队列有界：超出丢最旧
         while len(entries) > self._BG_MAX_PENDING_PER_SESSION:
@@ -676,34 +719,48 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         return ""
 
     def _purge_pending(self, now: float | None = None) -> None:
-        """清理过期待注入项（TTL 外或已注入满次数），防止无上限增长。"""
+        """清理待注入项：TTL 过期，或 planner/replyer **两个通道都投过**。
+
+        v1.0.14 起回收判据是"通道覆盖完整"而不是"注入次数达上限"——
+        否则一条只被 planner 吃过（该轮没产出回复）的总结会在没进入成文模型
+        的情况下就被回收，等于整条链路白跑 60s。
+        """
         now = now if now is not None else time.time()
+        need = set(self._BG_INJECT_CHANNELS)
         for stream_id in list(self._bg_pending):
             kept = [
                 e for e in self._bg_pending[stream_id]
                 if now - float(e.get("ts") or 0) < self._BG_PENDING_TTL_SEC
-                and int(e.get("injected") or 0) < self._BG_MAX_INJECT
+                and not set(e.get("channels") or ()) >= need
             ]
             if kept:
                 self._bg_pending[stream_id] = kept
             else:
                 del self._bg_pending[stream_id]
 
-    def _take_pending_text(self, session_id: str) -> str:
-        """取出该会话待注入文本并累加注入计数，无可注入内容返回空串。
+    def _pending_for(self, session_id: str, channel: str) -> list[dict]:
+        """该会话里**还没投给本通道**的待注入项。"""
+        self._purge_pending()
+        return [
+            e for e in (self._bg_pending.get(session_id) or [])
+            if channel not in (e.get("channels") or ())
+        ]
+
+    def _take_pending_text(self, session_id: str, channel: str) -> str:
+        """取出该会话待注入文本并登记本通道，无可注入内容返回空串。
 
         **不在这里删除**——同一次请求的 attempt/retry 会重新触发 hook，
-        删除会导致重试时内容丢失；改为计数上限 + TTL 双保险回收。
+        删除会导致重试时内容丢失；改为"通道覆盖 + TTL"双保险回收。
         """
-        self._purge_pending()
-        entries = self._bg_pending.get(session_id)
+        entries = self._pending_for(session_id, channel)
         if not entries:
             return ""
         chunks: list[str] = []
         for entry in entries:
             chunks.append(str(entry.get("text") or ""))
+            entry.setdefault("channels", set()).add(channel)
             entry["injected"] = int(entry.get("injected") or 0) + 1
-        # 已达注入上限的项立即回收（不等下一次请求再惰性清理）
+        # 两通道都投过的项立即回收（不等下一次请求再惰性清理）
         self._purge_pending()
         return "\n\n".join(c for c in chunks if c)
 
@@ -740,10 +797,18 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         兼容三种载荷形态（同 cv_lyric_context 双链路注入）：
         prompt（str）／ messages（list）／ items（Context Item 快照列表）。
 
-        顺序很关键：**先判 payload 是否已含 marker，再取用队列**。
-        v1.0.12 是"先取用后判重"，于是同一次请求的 attempt/retry 会在
-        载荷已带 marker 的情况下白烧一次注入计数（`_BG_MAX_INJECT=2`），
-        把 replyer 那一格挤掉 —— 表现为 replyer 看不到画面内容。
+        ⚠ **必须回传完整 kwargs，不能只回传改动键**（v1.0.14 修）。
+        Hook 契约是 `modified_kwargs` **完整替换整个 kwargs（非增量合并）**——
+        见开发文档《03 Hook 系统与消息网关》「拦截/改写规则汇总」与
+        《02 装饰器与 ctx 能力清单》。只回传 `{"items", "item_schema_version"}`
+        会让：
+          · planner 丢掉 `tool_definitions` → 模型看不到工具，reply 都调不出来；
+          · replyer 丢掉 `attempt`/`max_retries`/`task_name`/`selected_model_name`
+            → 重试与模型选择失效。
+        回传完整 dict 在「替换」与「合并」两种语义下都正确，故这是唯一安全写法。
+
+        另一个顺序要点：**先判 payload 是否已含 marker，再取用队列**。
+        否则同一次请求的 attempt/retry 会在载荷已带 marker 的情况下白烧配额。
         """
         session_id = str(kwargs.get("session_id") or kwargs.get("chat_id") or "")
         if not session_id:
@@ -757,11 +822,13 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                     f"载荷字段={sorted(kwargs.keys())}）")
             return {}
 
-        prompt = kwargs.get("prompt")
-        messages = kwargs.get("messages")
-        items = kwargs.get("items")
+        # 完整替换语义的安全基线：原样带上全部字段，只覆盖需要改的键
+        base = dict(kwargs)
+        prompt = base.get("prompt")
+        messages = base.get("messages")
+        items = base.get("items")
 
-        # 判重（本轮载荷已注入过 → 直接放行，不消耗注入计数）
+        # 判重（本轮载荷已注入过 → 直接放行，不消耗通道配额）
         if isinstance(prompt, str) and _BG_INJECT_MARKER in prompt:
             return {}
         if isinstance(messages, list) and any(
@@ -772,30 +839,43 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         if isinstance(items, list) and _BG_INJECT_MARKER in self._item_texts(items):
             return {}
 
-        text = self._take_pending_text(session_id)
+        has_payload = (isinstance(prompt, str) or isinstance(messages, list)
+                       or isinstance(items, list))
+        if not has_payload:
+            # 只有"确实有待注入内容"时才提示，避免每轮刷屏
+            if self._pending_for(session_id, channel):
+                self.ctx.logger.info(
+                    f"关键帧总结待注入但请求载荷无 prompt/messages/items"
+                    f"（{channel}，字段={sorted(kwargs.keys())}）")
+            return {}
+
+        text = self._take_pending_text(session_id, channel)
         if not text:
             return {}
 
-        modified: dict = {}
+        changed: list[str] = []
         if isinstance(prompt, str):
-            modified["prompt"] = f"{prompt}\n\n{text}"
+            base["prompt"] = f"{prompt}\n\n{text}"
+            changed.append("prompt")
         if isinstance(messages, list):
-            modified["messages"] = list(messages) + [
+            base["messages"] = list(messages) + [
                 {"role": "system", "content": text}]
+            changed.append("messages")
         if isinstance(items, list):
-            modified["items"] = list(items) + [self._build_system_item(text)]
-            modified["item_schema_version"] = kwargs.get(
+            base["items"] = list(items) + [self._build_system_item(text)]
+            base["item_schema_version"] = kwargs.get(
                 "item_schema_version", CONTEXT_ITEM_SCHEMA_VERSION)
+            changed.append("items")
 
-        if not modified:
-            self.ctx.logger.info(
-                f"关键帧总结待注入但请求载荷无 prompt/messages/items"
-                f"（{channel}，字段={sorted(kwargs.keys())}）")
-            return {}
+        # 用于日志可读性：列出该会话仍在队列里的视频（可能含本通道之外的状态）
+        ids = [
+            str(e.get("video_id") or "")
+            for e in (self._bg_pending.get(session_id) or [])
+        ]
         self.ctx.logger.info(
-            f"关键帧总结已注入{channel}上下文（{'/'.join(sorted(modified))}）")
-        return modified
-
+            f"关键帧总结已注入{channel}上下文（{'/'.join(changed)}，"
+            f"回传完整 kwargs {len(base)} 键）: {'/'.join(ids) or '—'}")
+        return base
     @HookHandler(
         "maisaka.planner.before_request",
         name="inject_planner_frame_summary",

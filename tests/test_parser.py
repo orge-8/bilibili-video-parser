@@ -1222,17 +1222,24 @@ class TestV112ContextInject:
         await plugin.on_unload()
 
     async def test_inject_limit_then_expires(self, plugin):
-        """同一条总结注入达到上限后不再注入（防后续多轮反复出现）。"""
+        """两通道各投一次后回收（防后续多轮反复出现）。
+
+        v1.0.14：回收判据由"全局次数上限"改为"planner + replyer 都投过"。
+        """
         await self._queue_one(plugin)
-        for _ in range(plugin._BG_MAX_INJECT):
-            r = await plugin.inject_planner_frame_summary(
-                session_id="stream-1", item_schema_version=1, items=[])
-            assert r.get("modified_kwargs")
-        # 达到上限 → 队列清空 → 后续请求无注入
-        assert plugin._bg_pending.get("stream-1") in (None, [])
-        r = await plugin.inject_planner_frame_summary(
+        r1 = await plugin.inject_planner_frame_summary(
             session_id="stream-1", item_schema_version=1, items=[])
-        assert r == {"action": "continue"}
+        assert r1.get("modified_kwargs")
+        # 只投过 planner：还没进过成文模型，不能回收
+        assert plugin._bg_pending.get("stream-1")
+        r2 = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert r2.get("modified_kwargs")
+        # 两通道都投过 → 回收 → 后续请求无注入
+        assert plugin._bg_pending.get("stream-1") in (None, [])
+        r3 = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert r3 == {"action": "continue"}
         await plugin.on_unload()
 
     async def test_ttl_expiry_blocks_injection(self, plugin):
@@ -1589,10 +1596,9 @@ class TestV113BackgroundObservability:
         await plugin.on_unload()
 
     async def test_marker_check_does_not_burn_inject_count(self, plugin):
-        """载荷已含 marker 时不得消耗注入计数（重试场景）。
+        """载荷已含 marker 时不得消耗通道配额（重试场景）。
 
-        v1.0.12 是"先取用后判重"，重试会把 `_BG_MAX_INJECT=2` 的两格
-        烧掉一格甚至两格，导致 replyer 拿不到内容。
+        v1.0.12 是"先取用后判重"，重试会把配额白烧掉，导致 replyer 拿不到内容。
         """
         self._bind_host(plugin)
         await plugin.on_load()
@@ -1606,16 +1612,17 @@ class TestV113BackgroundObservability:
             session_id="stream-1", item_schema_version=1, items=items)
         assert r == {"action": "continue"}
         assert plugin._bg_pending["stream-1"][0]["injected"] == 0, \
-            "判重应在取用之前，重试不得白烧注入计数"
+            "判重应在取用之前，重试不得白烧通道配额"
+        assert not plugin._bg_pending["stream-1"][0]["channels"]
         # 去掉 marker 后仍可正常注入
         r2 = await plugin.inject_planner_frame_summary(
             session_id="stream-1", item_schema_version=1, items=[])
         assert r2.get("modified_kwargs")
-        assert plugin._bg_pending["stream-1"][0]["injected"] == 1
+        assert plugin._bg_pending["stream-1"][0]["channels"] == {"planner"}
         await plugin.on_unload()
 
     async def test_planner_and_replyer_both_get_one_turn(self, plugin):
-        """一条总结正好够 planner + replyer 各注入一次（_BG_MAX_INJECT=2）。"""
+        """一条总结正好够 planner + replyer 各注入一次。"""
         self._bind_host(plugin)
         await plugin.on_load()
         self._stub(plugin)
@@ -1628,4 +1635,250 @@ class TestV113BackgroundObservability:
         assert p.get("modified_kwargs") and r.get("modified_kwargs")
         # 用尽 → 后续不再注入
         assert plugin._bg_pending.get("stream-1") in (None, [])
+        await plugin.on_unload()
+
+
+# ── v1.0.14：注入契约（完整 kwargs）+ 通道配额 ─────────────────
+
+class TestV114InjectContract:
+    """真机 16:33 复盘 + 开发文档核对：
+
+    ⚠ 文档两处（《02》《03》）都写明 `modified_kwargs` 是**完整替换**整个
+    kwargs（非增量合并）。只回传 `{"items", "item_schema_version"}` 会让
+    planner 丢掉 `tool_definitions`（→ 工具消失、reply 都调不出来）、
+    replyer 丢掉 `attempt`/`max_retries`/`task_name`/`selected_model_name`
+    （→ 重试与模型选择失效）。这是 v1.0.12/v1.0.13 的潜伏缺陷：因为队列一直
+    在 hook 触发之后才填充，从未真正注入过，所以一直没爆。
+
+    另：回收判据改为"通道覆盖完整"，避免没有产出回复的规划轮次白吃配额。
+    """
+
+    def _bind_host(self, plugin):
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return host
+
+    def _stub(self, plugin, vision_text="关键帧内容"):
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                return vision_text
+
+        plugin._vision = FakeVision()
+
+    @staticmethod
+    def _msg(session_id="stream-1"):
+        return {"session_id": session_id,
+                "message_info": {"group_info": {"group_id": 1},
+                                 "user_info": {"user_id": 456}}}
+
+    async def _queue_one(self, plugin, session_id="stream-1"):
+        await plugin.on_load()
+        self._stub(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(session_id))
+
+    # ---------- 完整 kwargs 回传 ----------
+
+    async def test_planner_modified_kwargs_keeps_all_keys(self, plugin):
+        """planner 注入后除 items/item_schema_version 外的字段必须原样保留。
+
+        真机 planner 载荷（16:34:12 诊断实录）：built_message_count,
+        hook_name, item_schema_version, items, selected_history_count,
+        selection_reason, session_id, tool_definitions。
+        """
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        kwargs = {
+            "hook_name": "maisaka.planner.before_request",
+            "session_id": "stream-1",
+            "item_schema_version": 1,
+            "items": [{"item_type": "UserMessageItem", "meta": {}, "parts": []}],
+            "tool_definitions": [{"name": "reply"}, {"name": "skip"}],
+            "built_message_count": 27,
+            "selected_history_count": 12,
+            "selection_reason": "recent",
+        }
+        r = await plugin.inject_planner_frame_summary(**kwargs)
+        mod = r["modified_kwargs"]
+        # 关键字段一个都不能少
+        assert mod["tool_definitions"] == [{"name": "reply"}, {"name": "skip"}], \
+            "丢掉 tool_definitions 会让 planner 看不见任何工具"
+        assert mod["built_message_count"] == 27
+        assert mod["selected_history_count"] == 12
+        assert mod["selection_reason"] == "recent"
+        assert mod["session_id"] == "stream-1"
+        assert mod["hook_name"] == "maisaka.planner.before_request"
+        # 注入生效
+        assert len(mod["items"]) == 2
+        assert "关键帧内容" in mod["items"][-1]["parts"][0]["text"]
+        await plugin.on_unload()
+
+    async def test_replyer_modified_kwargs_keeps_all_keys(self, plugin):
+        """replyer 注入后 retry / 模型选择等字段必须原样保留。
+
+        真机 replyer 载荷（16:34:35 诊断实录）：attempt, hook_name,
+        item_schema_version, items, max_retries, reply_message_id,
+        reply_reason, reply_tool_args, request_type, requested_model_name,
+        retry_count, selected_expression_ids, selected_model_name,
+        selected_model_visual, session_id, task_name。
+        """
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        kwargs = {
+            "hook_name": "maisaka.replyer.before_model_request",
+            "session_id": "stream-1",
+            "item_schema_version": 1,
+            "items": [],
+            "attempt": 2, "retry_count": 1, "max_retries": 3,
+            "task_name": "replyer", "request_type": "reply",
+            "requested_model_name": "LongCat-2.5-Preview",
+            "selected_model_name": "db-glm-5-2-260617",
+            "selected_model_visual": False,
+            "reply_message_id": "2096561099",
+            "reply_reason": "自然回应",
+            "reply_tool_args": {"msg_id": "1"},
+            "selected_expression_ids": [],
+        }
+        r = await plugin.inject_replyer_frame_summary(**kwargs)
+        mod = r["modified_kwargs"]
+        for key in ("attempt", "retry_count", "max_retries", "task_name",
+                    "request_type", "selected_model_name",
+                    "selected_model_visual", "reply_message_id",
+                    "reply_reason", "reply_tool_args"):
+            assert key in mod, f"{key} 被丢掉了"
+        assert mod["attempt"] == 2 and mod["max_retries"] == 3
+        assert mod["selected_model_name"] == "db-glm-5-2-260617"
+        assert len(mod["items"]) == 1
+        await plugin.on_unload()
+
+    async def test_prompt_shape_keeps_all_keys(self, plugin):
+        """prompt 形态同样回传完整 kwargs。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", prompt="原始提示词",
+            tool_definitions=[{"name": "reply"}], built_message_count=5)
+        mod = r["modified_kwargs"]
+        assert mod["prompt"].startswith("原始提示词")
+        assert mod["tool_definitions"] == [{"name": "reply"}]
+        assert mod["built_message_count"] == 5
+        await plugin.on_unload()
+
+    # ---------- 通道配额 ----------
+
+    async def test_planner_only_round_keeps_entry_for_replyer(self, plugin):
+        """关键契约：没有产出回复的规划轮次不得吃掉配额。
+
+        真机 16:34 第二轮 planner 就是这种轮次（结论"无需调用任何工具"，
+        根本没有 replyer）。若用全局计数，这轮就把配额吃掉一格甚至两格，
+        真正成文的那次 replyer 反而拿不到内容。
+        """
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        # 第 1 轮：只有 planner（该轮未产出回复）
+        r1 = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        assert r1.get("modified_kwargs")
+        # 第 2 轮：planner 已投过 → 不再重复注入（不刷屏）
+        r2 = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        assert r2 == {"action": "continue"}
+        # 但成文模型必须仍然拿得到
+        r3 = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", items=[])
+        assert r3.get("modified_kwargs"), "replyer 必须还能拿到内容"
+        assert "关键帧内容" in r3["modified_kwargs"]["items"][-1]["parts"][0]["text"]
+        # 两通道都投过 → 回收
+        assert plugin._bg_pending.get("stream-1") in (None, [])
+        await plugin.on_unload()
+
+    async def test_replyer_first_then_planner_also_recycles(self, plugin):
+        """顺序无关：replyer 先投、planner 后投，同样回收。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        r1 = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", items=[])
+        assert r1.get("modified_kwargs")
+        assert plugin._bg_pending.get("stream-1"), "只投过 replyer，不回收"
+        r2 = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        assert r2.get("modified_kwargs")
+        assert plugin._bg_pending.get("stream-1") in (None, [])
+        await plugin.on_unload()
+
+    async def test_ttl_still_recycles_unfinished_entry(self, plugin):
+        """通道没收全但已过期：TTL 兜底回收（防长期滞留）。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        assert r.get("modified_kwargs")
+        plugin._bg_pending["stream-1"][0]["ts"] = (
+            time.time() - plugin._BG_PENDING_TTL_SEC - 1)
+        r2 = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", items=[])
+        assert r2 == {"action": "continue"}
+        assert plugin._bg_pending == {}
+        await plugin.on_unload()
+
+    # ---------- 分级耗时日志 ----------
+
+    async def test_completion_logs_per_stage_timing(self, plugin):
+        """完成日志必须给出分级耗时（否则 63.7s 是雪碧图还是 VLM 无从判断）。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        # on_load + stub 已在 _queue_one 里跑过，这里重新跑一次任务以捕获日志
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ2"), self._msg("stream-2"))
+        done = [r.getMessage() for r in cap.records
+                if "关键帧后台任务完成" in r.getMessage()]
+        assert done, cap.text
+        msg = done[0]
+        for stage in ("解析短链", "取视频信息", "取雪碧图", "VLM 识别"):
+            assert stage in msg, f"缺少 {stage} 的分级耗时: {msg}"
+        await plugin.on_unload()
+
+    async def test_failure_log_carries_completed_stage_timing(self, plugin):
+        """失败日志除失败阶段外，还要带上"已完成那几级"的耗时。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+
+        class BoomClient(FakeBiliClient):
+            async def resolve_target(self, target):
+                return target
+
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                raise RuntimeError("雪碧图接口炸了")
+
+        plugin._client = BoomClient()
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        fails = [r.getMessage() for r in cap.records
+                 if "关键帧后台任务失败" in r.getMessage()]
+        assert fails
+        assert "阶段：取雪碧图" in fails[0]
+        assert "解析短链" in fails[0] and "取视频信息" in fails[0]
         await plugin.on_unload()
