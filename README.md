@@ -1,12 +1,56 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.18。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.19。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
 参考：[YukiSakiko/content_understanding_plugin](https://github.com/YukiSakiko/content_understanding_plugin)
 （hook 注入形态）、[Mettafy/bilibili_video_parser](https://github.com/Mettafy/bilibili_video_parser)
 （降级链思想）。
+
+## v1.0.19 安全修复：重定向会让凭据外发 / 白名单失效（上线前全检发现）
+
+用 `httpx.MockTransport` 拦截出站请求做了**行为级复现**（静态阅读发现不了，
+因为旧代码"看起来"有白名单、有 `raise`）。两处硬伤：
+
+| # | 现象 | 复现证据（v1.0.18 实测） | 影响 | 级别 |
+|---|---|---|---|---|
+| 1 | 媒体域/字幕域 302 到外部域时，`SESSDATA` **明文发给了外部域** | 出站记录 `[('i0.hdslb.com', cookie=…SESSDATA=…), ('evil.example.com', cookie=…SESSDATA=…)]`，且下载**成功**返回 138 字节 | 登录凭据泄漏（可被劫持 B 站 CDN/中间人利用） | 高 |
+| 2 | `_resolve_b23` 的逐跳白名单**没拦住请求**：`follow_redirects=True` 让 httpx 自行跟随中间跳 | 出站记录 `['b23.tv', '169.254.169.254']` —— 云元数据内网地址**已收到请求**；但函数仍抛同样的 ValueError，返回值看不出异常 | SSRF（半盲探测内网/元数据服务） | 中 |
+| 3 | `_napcat_get_msg` / `frame_vision` 把 `str(e)` 原样落日志 | 适配器异常消息内嵌 `cookies=SESSDATA=…` 时，登录态明文写进日志文件 | 凭据泄漏（日志） | 中 |
+| 4 | `_extract_frames` / `_frames_to_data_urls` 是同步 PIL 操作，直接在 async 里跑 | ticker 并发计数 **0**（事件循环被完全堵死），日志无任何异常 | 关键帧期间 bot 收不到任何消息 | 低 |
+
+### 修法（每处都配了正/负对照用例）
+
+1. **不再自动跟随重定向**（`_new_client(follow_redirects=False)`），改为调用方**手动逐跳**
+   处理并校验白名单 —— 白名单从此覆盖**每一跳**，而不只是初始 URL。
+2. **凭据按域写入 cookie jar**（`client.cookies.set(k, v, domain=".bilibili.com")`）：
+   跨主机跳转时 httpx 按 jar 重新派生 cookie，非该域拿不到任何凭据。
+   *（这是 httpx 的真实语义：无域限定 jar 会匹配任意主机；按请求传 `cookies=` 又已被弃用，
+   域限定 jar 同时解决两点。）*
+3. **凭据与"能不能取图"解耦**：媒体下载走**独立无 cookie client**，
+   不在白名单只意味着"不带凭据"，而不是"拒绝取图"，避免白名单漏域名时把正常功能一起杀掉。
+4. **统一脱敏** `redact_secrets()`：所有外部来源字符串（异常、适配器返回）落日志前过一遍，
+   只吃值、保留键名（`SESSDATA=<redacted>`，排障信息不丢）。
+5. **同步 CPU 工作丢线程池**（`await asyncio.to_thread(...)`）。
+
+### 反向验证（证明用例有牙齿）
+
+把断言拿回到 **git 里的 v1.0.18 原始文件**上跑（比"还原写法"更硬）：
+
+| 断言 | v1.0.18 | v1.0.19 |
+|---|---|---|
+| 媒体 302 后外部域收到凭据 | **FAIL**（外泄 True，返回 138 字节） | PASS（只请求 `i0.hdslb.com`） |
+| b23 302 后越界域未收到请求 | **FAIL**（`169.254.169.254` 已收到） | PASS（只请求 `b23.tv`） |
+| 切帧期间事件循环仍可调度 | **FAIL**（ticker = 0） | PASS（ticker = 18 / 18 / 18） |
+
+> 第 2 项的隐蔽之处：旧代码**也抛了同样的 ValueError**，返回值完全正常 ——
+> 只有出站请求记录能暴露越界访问。
+
+### 无回归确认
+
+`https://api.bilibili.com` 仍照常收到 `buvid3` + `SESSDATA`；白名单内的跳转
+（`b23.tv → www.bilibili.com`、`i0.hdslb.com → i1.hdslb.com`）仍能正常解析/下载。
 
 ## 功能
 
@@ -115,13 +159,22 @@ pip install httpx pillow
 
 | # | 命令 | 验的是什么 |
 |---|---|---|
-| ① | `python -m pytest tests/ -q` | 行为与回归（128 条，含源码级守卫） |
+| ① | `python -m pytest tests/ -q` | 行为与回归（**143 条**，含安全/卫生审计用例） |
 | ② | `python tests/smoke_test.py` | fakehost 端到端：组件注册 + 命令/工具/hook 实际调用 |
 | ③ | `python ~/.workbuddy/skills/maibot-plugin-prep/scripts/check_plugin.py`（**cwd = 插件目录，不带参数**） | manifest / 组件 / 依赖 / 命名规范静态检查 |
 | ④ | `<host>/python-env/python.exe tests/host_load_probe.py` | **真机宿主加载闸**（见下） |
 
 > ③ 认准上面这个副本。`check_plugin.py` 在本机有多份拷贝，`~/maibot-dev-tools/` 下那份是
 > **较早的简版**（输出 `[OK]` 且多 24 条），拿它跑出来的数字和历次门禁记录对不上。
+
+安全与卫生审计用例：
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/test_parser.py` | 既有 128 条行为/回归 |
+| `tests/test_v1019_egress.py` | 出站安全：凭据不外发、逐跳白名单、日志脱敏、同步 CPU 卸载 |
+| `tests/test_v1019_hygiene.py` | 文档一致性、版本对齐、注入块守卫、命令正则 |
+
 
 ### 为什么需要 ④ `host_load_probe.py`
 
@@ -144,11 +197,11 @@ pip install httpx pillow
 退出码：`0` 通过/跳过、`2` 未发现插件、`3` 加载失败、`4` 组件数不符。
 只加载本插件，不触碰同目录其它插件。
 
-v1.0.18 实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）：
+v1.0.19 实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）：
 
 ```
 [host] version = 1.3.0
-[loaded] org.mai-mai.bilibili-video-parser v1.0.18 type=extension
+[loaded] org.mai-mai.bilibili-video-parser v1.0.19 type=extension
 [loaded] capabilities = ['send.text', 'llm.generate', 'api.call']
 [components] {'COMMAND': 1, 'HOOK_HANDLER': 3, 'TOOL': 1}
   [COMMAND] bili_parse  (handler=cmd_bili)
@@ -158,6 +211,10 @@ v1.0.18 实测（Host 1.3.0 / SDK 2.7.0 / Python 3.12）：
   [TOOL] parse_bilibili_video
 [PASS] 宿主加载门禁通过：manifest 兼容 + SDK 契约 + 组件注册全部符合预期
 ```
+
+v1.0.19 四道门禁：`pytest 159/159`、`smoke PASS`、`check_plugin PASS37 WARN4 FAIL0`、
+`host_load_probe PASS`；新增 31 条安全/卫生用例在**宿主自带 Python（3.12 / SDK 2.7.0 /
+httpx 0.28.1）**上同样 `31/31`，无 SDK 版本漂移。
 
 ## v1.0.16 修复：逐视频判重（全局 marker 会永久压掉后续所有视频）
 

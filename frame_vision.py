@@ -10,6 +10,12 @@ import asyncio
 import base64
 import io
 
+# 双路径导入（Runner 包式加载 / fakehost 平铺加载都可用）
+try:
+    from .bili_video import redact_secrets
+except ImportError:  # pragma: no cover
+    from bili_video import redact_secrets
+
 # Pillow 缺失时优雅降级（manifest 已声明，正常环境必装）
 try:
     from PIL import Image
@@ -149,10 +155,13 @@ class FrameVisionManager:
             logger.warning(f"雪碧图下载失败: {sprite_urls[0][:100]}")
             return None
         try:
-            frames = _extract_frames(sprite_bytes, shot_meta, max_frames)
+            # audit 第 13 项：PIL 切帧是同步 CPU 密集操作，直接 await 会阻塞事件循环
+            # （期间 bot 收不到任何消息且日志无异常）→ 丢到线程池执行
+            frames = await asyncio.to_thread(
+                _extract_frames, sprite_bytes, shot_meta, max_frames)
         except Exception as e:
-            self.last_failure_reason = f"雪碧图切帧异常: {e}"
-            logger.warning(f"雪碧图切帧失败: {e}")
+            self.last_failure_reason = f"雪碧图切帧异常: {redact_secrets(e)}"
+            logger.warning(f"雪碧图切帧失败: {redact_secrets(e)}")
             return None
         if not frames:
             self.last_failure_reason = "雪碧图切帧结果为空"
@@ -189,7 +198,8 @@ class FrameVisionManager:
             self.last_failure_reason = "视觉任务/模型均未配置"
             logger.warning("视觉任务/模型均未配置，跳过关键帧识别")
             return None
-        data_urls = _frames_to_data_urls(frames)
+        # 同为同步 CPU 操作（最多 9 帧 base64），一并丢线程池
+        data_urls = await asyncio.to_thread(_frames_to_data_urls, frames)
         content = [{"type": "text",
                     "text": _FRAME_DESC_PROMPT.format(n=len(data_urls), max_chars=desc_max)}]
         for url in data_urls:
@@ -208,10 +218,10 @@ class FrameVisionManager:
                 self.last_failure_reason = (
                     f"帧描述超时（RPC {VISION_RPC_TIMEOUT_MS}ms 内未返回）")
                 logger.warning(
-                    f"关键帧识别超时（RPC {VISION_RPC_TIMEOUT_MS}ms）: {e}")
+                    f"关键帧识别超时（RPC {VISION_RPC_TIMEOUT_MS}ms）: {redact_secrets(e)}")
             else:
-                self.last_failure_reason = f"帧描述异常: {e}"
-                logger.warning(f"关键帧识别失败: {e}")
+                self.last_failure_reason = f"帧描述异常: {redact_secrets(e)}"
+                logger.warning(f"关键帧识别失败: {redact_secrets(e)}")
             return None
         text = self._extract_text(result)
         if not text:
@@ -246,10 +256,10 @@ class FrameVisionManager:
                 self.last_failure_reason = (
                     f"合成总结超时（RPC {SUMMARY_RPC_TIMEOUT_MS}ms 内未返回）")
                 logger.warning(
-                    f"关键帧总结超时（RPC {SUMMARY_RPC_TIMEOUT_MS}ms）: {e}")
+                    f"关键帧总结超时（RPC {SUMMARY_RPC_TIMEOUT_MS}ms）: {redact_secrets(e)}")
             else:
-                self.last_failure_reason = f"合成总结异常: {e}"
-                logger.warning(f"关键帧总结失败: {e}")
+                self.last_failure_reason = f"合成总结异常: {redact_secrets(e)}"
+                logger.warning(f"关键帧总结失败: {redact_secrets(e)}")
             return None
         text = self._extract_text(result)
         if not text:
