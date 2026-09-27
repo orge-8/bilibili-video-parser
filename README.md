@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.7。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.8。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,20 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.8 功能：关键帧识别后台补发（不阻塞消息流）
+
+- **背景**：关键帧 VLM 在宿主上单次 20~56s，hook 的 8s 预算塞不下，自动检测
+  一直到不了 L2b。阻塞式加预算会让 bot 回复延迟近一分钟（1.3.0 事件循环
+  watchdog 已在报卡顿），不可取。
+- **方案（后台补发）**：hook 轻量注入（秒级，L1/字幕/简介）完成后，合格视频
+  （`enable_frame_vision` 开 + 时长 ≥ `min_video_duration_sec` + 已配置视觉任务）
+  自动孵化后台任务跑关键帧 VLM + 宿主总结，完成后经适配器 API
+  （`send_group_msg` / `send_private_msg`）补发一条 `[B站关键帧总结·标题]` 消息。
+- 体验：视频分享 → bot 立即带基础信息回复 → 数十秒后追加一条关键帧总结。
+- 同视频 30 分钟内只补发一次；`/bili` 与 Tool 路径不变（关键帧同步跑）。
+- 配置：`trigger.enable_frame_vision_in_hook` 语义变更为"后台补发开关"，默认开。
+  不想要补发消息可改回 false（`/bili` 仍可完整解析）。
 
 ## v1.0.7 修复：L1 官方 AI 总结接口（从未成功过的隐藏 bug）
 

@@ -367,10 +367,10 @@ class TestV101Fixes:
         assert client.resolved.count("b23:AbCdEf9x") == 1
         await plugin.on_unload()
 
-    async def test_hook_skips_frame_vision_by_default(self, plugin):
-        """hook 路径默认不跑关键帧（enable_frame_vision_in_hook=False）。"""
+    async def test_hook_light_path_skips_frame_vision(self, plugin):
+        """hook 轻量路径不跑关键帧（v1.0.8 起关键帧转后台补发，注入路径永远跳过）。"""
         await plugin.on_load()
-        assert plugin.config.trigger.enable_frame_vision_in_hook is False
+        assert plugin.config.trigger.enable_frame_vision_in_hook is True  # 后台补发开关默认开
         called = {"vision": False}
 
         class FakeVision:
@@ -842,3 +842,108 @@ class TestV107Conclusion:
             {"bvid": "BV1Sq4y167Rj", "cid": 1, "owner_mid": 2})
         assert r is None
         assert "data.code=1" in client2.last_conclusion_error
+
+
+# ── v1.0.8 修复项回归：关键帧后台补发 ─────────────────────────
+
+class TestV108BackgroundFrameVision:
+    """hook 轻量注入后，关键帧识别+宿主总结转后台任务并经适配器 API 补发。"""
+
+    def _make_plugin(self, plugin, api_calls: list, vision_result="关键帧看到的内容"):
+        """给 plugin 挂 mock client/vision/api 代理，返回 (vision_called, info_used)。"""
+        import types as _types
+
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "某长视频",
+                        "duration": 300, "owner_mid": 5,
+                        "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+        vision_called = {"n": 0}
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                vision_called["n"] += 1
+                return vision_result
+
+        plugin._vision = FakeVision()
+
+        class FakeAPI:
+            async def call(self, api_name, version="", **kwargs):
+                api_calls.append((api_name, kwargs))
+
+        plugin.ctx.api = _types.SimpleNamespace(call=FakeAPI().call)
+        return vision_called
+
+    async def test_bg_task_sends_group_followup(self, plugin):
+        await plugin.on_load()
+        api_calls: list = []
+        self._make_plugin(plugin, api_calls)
+        target = VideoTarget("BV1xx411c7XZ")
+        message = {"processed_plain_text": "[小程序] 卡片",
+                   "message_info": {"group_info": {"group_id": 123},
+                                    "user_info": {"user_id": 456}}}
+        await plugin._bg_frame_vision_task(target, message)
+        assert len(api_calls) == 1
+        name, kwargs = api_calls[0]
+        assert name == "adapter.napcat.message.send_group_msg"
+        assert kwargs["group_id"] == 123
+        assert "关键帧看到的内容" in kwargs["message"][0]["data"]["text"]
+        await plugin.on_unload()
+
+    async def test_bg_task_sends_private_followup(self, plugin):
+        await plugin.on_load()
+        api_calls: list = []
+        self._make_plugin(plugin, api_calls)
+        target = VideoTarget("BV1xx411c7XZ")
+        message = {"processed_plain_text": "[小程序] 卡片",
+                   "message_info": {"group_info": {},
+                                    "user_info": {"user_id": 456}}}
+        await plugin._bg_frame_vision_task(target, message)
+        assert api_calls[0][0] == "adapter.napcat.message.send_private_msg"
+        assert api_calls[0][1]["user_id"] == 456
+        await plugin.on_unload()
+
+    async def test_spawn_throttles_repeat_videos(self, plugin):
+        """同视频 30 分钟内只孵化一次后台任务。"""
+        await plugin.on_load()
+        api_calls: list = []
+        self._make_plugin(plugin, api_calls)
+        message = {"processed_plain_text": "x",
+                   "message_info": {"group_info": {"group_id": 1},
+                                    "user_info": {}}}
+        target = VideoTarget("BV1xx411c7XZ")
+        plugin._spawn_background_frame_vision(target, message)
+        n_tasks = len(plugin._bg_tasks)
+        assert n_tasks == 1
+        # 第二次孵化被节流
+        plugin._spawn_background_frame_vision(target, message)
+        assert len(plugin._bg_tasks) == n_tasks
+        await plugin.on_unload()
+
+    async def test_hook_spawns_background_after_inject(self, plugin):
+        """hook 注入成功后自动孵化后台任务（端到端）。"""
+        await plugin.on_load()
+        api_calls: list = []
+        self._make_plugin(plugin, api_calls)
+        message = {
+            "message_id": "bg-1",
+            "processed_plain_text": "看这个 https://b23.tv/AbCdEf9x",
+            "message_info": {"group_info": {"group_id": 123},
+                             "user_info": {"user_id": 456}},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        assert len(plugin._bg_tasks) == 1
+        # 等后台任务跑完（测试内立即 await）
+        for t in list(plugin._bg_tasks):
+            await t
+        assert len(api_calls) == 1
+        assert "关键帧看到的内容" in api_calls[0][1]["message"][0]["data"]["text"]
+        await plugin.on_unload()
