@@ -2405,6 +2405,68 @@ class TestV116PerVideoDedup:
         assert "BV1Bjg364EX1" not in injected, "已在上下文的那条不重复注入"
         await plugin.on_unload()
 
+    # ---------- 真机 19:33 实测的投递顺序：replyer 先命中、planner 下一轮补 ----------
+
+    async def test_replyer_first_then_planner_next_round_injects(self, plugin):
+        """**v1.0.16 首次真机成功的顺序**：planner 那轮队列还空（静默）→ replyer 命中。
+
+        真机 19:33–19:36 实测：planner hook 在轮次开始时触发（队列 19:34:06 才就绪，
+        晚约 10s）故那轮空手而归；replyer 贴着请求（19:36:29）命中并注入。
+        此时 `channels={'replyer'}` **不满足** `{planner, replyer}` 全覆盖 ⇒ 该项
+        **必须留在队列**（TTL 15 分钟），好让下一轮 planner 补上 —— 本用例锁住这个
+        顺序无关性（`test_inject_limit_then_expires` 覆盖的是 planner→replyer 的
+        相反顺序）。
+        """
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        # 第 1 轮 planner：入队之前触发，队列空 → 静默（真机 19:33:56 情形）
+        r0 = await plugin.inject_planner_frame_summary(
+            **{**self._kwargs(self.SID), "items": []})
+        assert r0 == {"action": "continue"}
+        # 后台任务入队（真机 19:34:06）
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1L2eS69EnT"), self._msg(self.SID))
+        # replyer 命中并注入（真机 19:36:29）
+        with _LogCapture(plugin) as cap:
+            r1 = await plugin.inject_replyer_frame_summary(
+                **{**self._kwargs(self.SID), "items": []})
+        assert r1.get("modified_kwargs")
+        assert "关键帧总结已注入replyer上下文" in cap.text
+        assert "回传完整 kwargs" in cap.text, "必须回传完整 kwargs（v1.0.14 契约）"
+        entry = plugin._bg_pending[self.SID][0]
+        assert entry["channels"] == {"replyer"}
+        assert entry["video_id"] == "BV1L2eS69EnT"
+        # 只投过 replyer ⇒ 不得回收，下一轮 planner 仍要拿到
+        assert plugin._bg_pending.get(self.SID), "只投 replyer 就回收 = 规划层永远看不到画面"
+        # 下一轮 planner（载荷不带 marker）→ 补投成功，随后两通道齐 → 回收
+        r2 = await plugin.inject_planner_frame_summary(
+            **{**self._kwargs(self.SID), "items": []})
+        assert r2.get("modified_kwargs"), "下一轮 planner 应能补投"
+        assert plugin._bg_pending.get(self.SID) in (None, [])
+        await plugin.on_unload()
+
+    async def test_persisted_injection_marks_planner_delivered(self, plugin):
+        """宿主若**持久化**了 hook 注入项：下一轮 planner 判重命中并登记已投递。
+
+        真机"待验证②"的两种可能之一（见 README）。两种都必须有日志 + 正确回收，
+        本用例锁住"持久化"这一支：命中→记 planner→两通道齐→回收→此后安静。
+        """
+        self._bind_host(plugin)
+        await self._queue(plugin, bvid="BV1L2eS69EnT")
+        await plugin.inject_replyer_frame_summary(
+            **{**self._kwargs(self.SID), "items": []})
+        assert plugin._bg_pending[self.SID][0]["channels"] == {"replyer"}
+        # 下一轮 planner 的 items 里**带着**注入项（宿主持久化）
+        items = self._ctx_items_with("[B站关键帧总结·BV1L2eS69EnT·猫娘计划]")
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                **{**self._kwargs(self.SID), "items": items})
+        assert r == {"action": "continue"}, "已在上下文 → 不得重复注入"
+        assert "已在上下文中" in cap.text
+        assert plugin._bg_pending.get(self.SID) in (None, []), "两通道齐 → 应回收"
+        await plugin.on_unload()
+
     async def test_marker_branch_is_observable(self, plugin):
         """纪律性用例：守住 v1.0.16 的修复不被回退 —— 判重分支必须留日志。
 
@@ -2416,3 +2478,34 @@ class TestV116PerVideoDedup:
         src = inspect.getsource(type(plugin)._inject_pending)
         assert "已在上下文中" in src, "判重命中必须有日志，不得静默"
         assert "_diag_no_inject" in src, "未注入原因必须经统一诊断出口"
+
+    # ---------- v1.0.17：注入日志必须报「实际投递的视频」 ----------
+
+    async def test_injection_log_names_delivered_video_and_queue_state(self, plugin):
+        """注入日志的尾段必须是**本次投递的视频**，并说明队列去向。
+
+        真机 19:36:45 现象：`关键帧总结已注入planner上下文（items，回传完整 kwargs
+        8 键）: —` —— 注入**成功**了，尾部却是 `—`。原因：该行原本读的是
+        "注入**之后**队列还剩什么"，而这次投递正好让两通道投齐、条目被当场回收
+        ⇒ 读到空 ⇒ `—`，读起来像"什么都没注入"（一个纯诊断性的自伤）。
+        """
+        self._bind_host(plugin)
+        await self._queue(plugin, bvid="BV1L2eS69EnT")
+        # replyer 先投（真机 19:36:29）：此时条目仍在队列
+        with _LogCapture(plugin) as cap1:
+            r1 = await plugin.inject_replyer_frame_summary(**self._kwargs(self.SID))
+        assert r1.get("modified_kwargs")
+        line1 = [r.getMessage() for r in cap1.records
+                 if "已注入replyer上下文" in r.getMessage()][0]
+        assert "BV1L2eS69EnT" in line1, f"日志必须报出实际投递的视频: {line1}"
+        assert "仍在队列" in line1, f"只投一通道应说明仍留在队列: {line1}"
+        # planner 补投（真机 19:36:45）：两通道投齐 → 当场回收，日志仍须报出视频
+        with _LogCapture(plugin) as cap2:
+            r2 = await plugin.inject_planner_frame_summary(**self._kwargs(self.SID))
+        assert r2.get("modified_kwargs")
+        line2 = [r.getMessage() for r in cap2.records
+                 if "已注入planner上下文" in r.getMessage()][0]
+        assert "BV1L2eS69EnT" in line2, (
+            f"投齐后被回收也不许打成 `: —`（真机 19:36:45 的原缺陷）: {line2}")
+        assert "已回收" in line2, f"应说明队列已清空: {line2}"
+        await plugin.on_unload()

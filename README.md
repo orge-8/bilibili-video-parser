@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.16。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.17。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -162,15 +162,115 @@ already = [e for e in pending if self._marker_for(e["video_id"]) in payload_text
 现在新增 `_bg_served`（正常结束痕迹）与 `_bg_enqueued`（入队痕迹）**配对**判断：
 两者都在、时间又对不上，才说明内容真丢了。
 
-### 验证要点（下次真机应看到）
+### 真机验证：注入链路全绿（19:28–19:38，v1.0.16 首次实跑）
 
-- ✅ 出现 `关键帧总结已注入planner上下文（items，回传完整 kwargs 8 键）` 与
-  `关键帧总结已注入replyer上下文（…16 键）`；
-- ✅ 聊天流**不出现** `[B站关键帧总结·…]` 裸消息（仍是上下文注入，不刷屏）；
-- ✅ 连续多个视频时，**每个**视频都有自己的注入日志（不再"第一条之后永久静默"）。
+视频：`【猫娘计划】插件开发，你也可以`（`b23:ma6Fd0j` / `BV1L2eS69EnT`，1:35，
+L1 官方总结未命中 → 降级 L2 字幕 + 后台关键帧双链路）。本窗口 `19:29:54` 有
+`Maisaka 运行时已启动`（即该实例刚起），因此**两条探针的首次触发都落在本窗口内**，
+证据链完整：
 
-- 门禁：pytest **116/116**（净增 9 用例：`TestV116PerVideoDedup` 11 条，
-  其中 2 条替换了 v1.0.12 时代前提过时的用例）、smoke PASS、check_plugin PASS37 WARN4 FAIL0。
+```
+19:30:18 关键帧注入探针：planner hook 首次触发，载荷字段=[built_message_count, hook_name,
+         item_schema_version, items, selected_history_count, selection_reason, session_id,
+         tool_definitions]，session_id='0123456789abcdef0123456789abcdef'，实例 0x273a5b4fce0
+19:33:38 关键帧注入探针：replyer hook 首次触发，载荷字段=[attempt, hook_name, item_schema_version,
+         items, max_retries, reply_message_id, reply_reason, reply_tool_args, request_type,
+         requested_model_name, retry_count, selected_expression_ids, selected_model_name,
+         selected_model_visual, session_id, task_name]，session_id='79588bdc…'，实例 0x273a5b4fce0
+19:33:56 官方 AI 总结不可用，降级 L2: BV1L2eS69EnT | data.code=1（1=未识别到语音, -1=不支持AI摘要）
+19:33:56 关键帧后台任务已孵化（解析→信息→雪碧图→VLM→入队）: b23:ma6Fd0j
+19:34:06 关键帧总结已入待注入队列（会话 0123456789abcdef0123456789abcdef，队列 1 条，
+         等下一次模型请求注入；实例 0x273a5b4fce0）: BV1L2eS69EnT
+19:34:06 关键帧后台任务完成（耗时 9.6s：解析短链 0.2s/取视频信息 0.1s/取雪碧图 0.2s/
+         VLM 识别 9.0s/入队 0.0s）: BV1L2eS69EnT
+19:36:29 关键帧总结已注入replyer上下文（items，回传完整 kwargs 16 键）: BV1L2eS69EnT   ← ✅ replyer 命中
+19:36:45 关键帧总结已注入planner上下文（items，回传完整 kwargs 8 键）: —               ← ✅ planner 命中（尾部 `—` 见 v1.0.17）
+```
+
+**这是 v1.0.12 引入上下文注入以来第一次真正注入成功**，四个结论全部落地：
+
+| 观察到的事实 | 结论 |
+|---|---|
+| 两条探针都出现，且实例 `0x273a5b4fce0` 与入队日志**逐字一致** | 三联对账（hook 执行✓ / 会话键✓ / 实例✓）**已无需再怀疑** |
+| 注入日志出现了 | v1.0.15 那个"三联对账全过却零注入"的死局被解开 ⇒ **判重出口确实是真因** |
+| 形态都是 **`items`** | 与 17:20 载荷实测一致：真机只有 items 一条通道在跑 |
+| **`回传完整 kwargs 16 键` / `8 键`** | 载荷字段数与探针实测**完全吻合** ⇒ v1.0.14 的「完整替换」契约生效，`attempt`/`task_name`/`selected_model_name` 等一个没丢 |
+
+#### 顺带确认：宿主**不**持久化 hook 注入项
+
+19:36:45 的 planner 是**重新注入**（`已注入planner上下文`），而**不是**命中判重
+（`已在上下文中`）。这说明宿主**没有**把 replyer 那次注入的 `SystemMessageItem`
+存回会话上下文 —— 否则 planner 的 `items` 里会带着 marker、必然走判重分支。
+
+> 这个结论对整个「hook 上下文注入」模式都重要：**注入是"每请求一次性"的，
+> 不会跨请求留存**。因此逐视频判重（v1.0.16）在真机上的实际作用是**防御性**的
+> —— 它防的是"插件自己的队列在多轮之间重复投递"，而不是"宿主持久化"。
+> 也说明 TTL/通道配额回收**必须可靠**，因为宿主不会替你记住"已经给过了"。
+
+#### 端到端生效证据
+
+19:36:45 planner 拿到关键帧总结 → 19:37:13 `工具=reply` → 19:37:15 回复
+**「猫娘计划 听着就好可爱 可惜点进去黑屏哈哈」**，且 planner 的
+`reply_reference` 写明「视频内容主要是黑屏，实际内容不多」——
+"点进去黑屏"属于**画面层**判断，而该视频的 L2 字幕讲的是插件开发技巧、只字未提黑屏，
+故这句极可能来自关键帧总结。⚠ 保留一分谨慎：封面描述里也出现了"封面黑底"，
+不能算完全铁证。
+
+#### 为什么 planner 到第二轮才命中（设计内，非缺陷）
+
+planner hook 贴着**轮次开始**触发（19:33:52 开始第 2 轮 → 轮内 planner），而队列
+**19:34:06** 才就绪 —— **晚了约 10s**，故第 2 轮的 planner 队列还是空的（静默）。
+本轮又因模型 `LongCat-2.5-Preview` **硬超时 180s**（19:33:18 切换模型，整轮 Planner
+耗时 **213s**）被拉长，replyer 直到 **19:36:29** 才发出并贴着 hook 命中。
+这是**第三次**印证：planner 触发早（距请求 22~50s）、replyer 贴着请求，
+**replyer 才是迟到内容的第一有效注入点**；planner 由**下一轮**补上。
+
+### v1.0.17：修掉注入日志尾部的 `—`
+
+上表 19:36:45 那行 `: —` 是**日志缺陷、不是注入失败**。原写法读的是
+"注入**之后**队列还剩什么"，而这次投递恰好让 planner + replyer 两通道投齐、
+条目被 `_purge_pending` **当场回收** ⇒ 读到空 ⇒ 显示 `—`，读起来像"什么都没注入"。
+现改为读**本次实际投递的条目**，并附上队列去向：
+
+```
+关键帧总结已注入replyer上下文（items，回传完整 kwargs 16 键）: BV1L2eS69EnT；仍在队列 BV1L2eS69EnT
+关键帧总结已注入planner上下文（items，回传完整 kwargs 8 键）: BV1L2eS69EnT；已回收：本会话队列已清空
+```
+
+一眼即可判断"这一轮投了什么、下一轮还要不要再投"。
+
+### 仍待验证：同一会话**连续两个**视频
+
+本次窗口里只有 `BV1L2eS69EnT` 一个视频进了待注入队列（另外三条
+`BV17Bi3BXERy`/`BV1rd4y1a7JG`/`BV1h9bz66E8m` 都命中 **L1 官方总结**，走
+`processed_plain_text` 直通路径，不经过队列）。且本次是「整目录替换 + 完整重启」
+一起做的，所以**严格说还不能完全排除**一个替代解释：成功只是**重启清掉了残留状态**，
+而非逐视频判重生效。判别的决定性实验仍然是 —— **同一会话连发两个 B 站视频**：
+
+| 第二个视频的表现 | 结论 |
+|---|---|
+| 照常出现 `关键帧总结已注入…` | ✅ 逐视频判重生效（v1.0.16 修复确认） |
+| 又变成零注入 | ❌ 还有别的残留状态在压制，回到三联对账 + 判重出口继续查 |
+
+### 其余观察
+
+- `19:34:01 event_loop_watchdog 事件循环卡顿 迟到=0.83s` —— 与 v1.0.15 记录的
+  `frame_vision` 同步 CPU 工作（`_extract_frames` PIL / `_frames_to_data_urls` base64）
+  同类现象，量级（0.83s vs 17:20 的 5.23s）不足以定论，仍列为低优先加固项。
+- 本窗口 `event_loop_watchdog` 还报了 `19:30:16 loop=main 迟到=6.06s`（+ webui 1.56s），
+  但同一时刻叠加了记忆双路检索、向量索引补建、多路模型超时重试等**宿主侧**重活，
+  归因到本插件不成立。
+- **迟到内容的固有窗口**：若 planner 秒回，replyer 可能在 19:34:0x 就发出
+  （早于/紧贴 19:34:06 入队）⇒ 那轮必然 miss，靠下一轮补投。TTL 15 分钟足够宽，
+  但要注意"补投"这一点决定了**用户看到画面理解要等下一轮**。
+- 环境噪声（与插件无关）：`LongCat-2.5-Preview` 多次 30s 网络超时，
+  `19:37:14 repeater-recall 自评 LLM 调用失败（RPCError E_TIMEOUT 30000ms）`，
+  `character-recognizer` 视觉请求 60s 超时 + `anime_trace` HTTP 429。
+
+- 门禁：pytest **119/119**（`TestV116PerVideoDedup` 12 条：v1.0.16 新增 9 条 +
+  真机补测 2 条（replyer 先命中 / planner 下一轮补投、注入项持久化）+ v1.0.17 新增 1 条
+  （注入日志必须报出实际投递项）；另有 2 条 v1.0.12 时代前提过时的用例就地改写）；
+  smoke PASS（command1/tool1/hook_handler3）、check_plugin PASS37 WARN4 FAIL0。
 
 ## v1.0.15 修复：注入链路诊断（把"死局"变成可定位）
 
