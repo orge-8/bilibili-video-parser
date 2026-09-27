@@ -1882,3 +1882,281 @@ class TestV114InjectContract:
         assert "阶段：取雪碧图" in fails[0]
         assert "解析短链" in fails[0] and "取视频信息" in fails[0]
         await plugin.on_unload()
+
+
+class TestV115InjectDiagnostics:
+    """真机 17:20 死局复盘（v1.0.15）。
+
+    现象：关键帧总结 **10.5s** 就入队，距 planner hook 触发还有 13s
+    （队列已就绪 —— 这是 v1.0.12 以来第一次"内容备好后才开轮"的干净窗口），
+    两个 hook 都该触发，但注入日志一行都没有。当时无法定位，因为所有非命中
+    路径都是裸 return。本版把三种根因全部变成日志事实：
+
+      ① hook 根本没执行              → 每通道首次触发打探针（载荷字段/session/实例 id）；
+      ② 入队与注入 session_id 不同源 → 用"120s 内**别的**会话刚入过队"点出；
+      ③ 队列被清空（插件重载）        → 用"曾入队却查不到 + 实例 id"点出。
+
+    同时必须**保持正常轮次安静**（大多数轮次本就没有待注入内容），
+    否则每轮两条噪音会淹没真信号 —— 这是本类一半用例在守的边界。
+    """
+
+    SID = "0123456789abcdef0123456789abcdef"   # 真机示例用户私聊会话键
+
+    def _bind_host(self, plugin):
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return host
+
+    def _stub(self, plugin, vision_text="关键帧内容"):
+        class BgClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                return {"bvid": target.video_id, "cid": 1, "title": "长视频",
+                        "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                        "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                        "pages": 1, "page": 1}
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+        plugin._client = BgClient()
+
+        class FakeVision:
+            async def analyze(self, info, shot, client, urls):
+                return vision_text
+
+        plugin._vision = FakeVision()
+
+    @staticmethod
+    def _msg(session_id):
+        return {"session_id": session_id,
+                "message_info": {"group_info": {"group_id": 1},
+                                 "user_info": {"user_id": 456}}}
+
+    @staticmethod
+    def _planner_kwargs(session_id):
+        """真机 17:20:39 planner 载荷字段（cv-lyric-context 诊断实录）。
+
+        注意真机清单里**没有 prompt/messages**，只有 items —— 所以 items
+        分支是唯一有效注入路径，另两条是兼容性兜底。
+        """
+        return {
+            "hook_name": "maisaka.planner.before_request",
+            "session_id": session_id, "item_schema_version": 1,
+            "items": [{"item_type": "UserMessageItem", "meta": {}, "parts": []}],
+            "tool_definitions": [{"name": "reply"}, {"name": "skip"}],
+            "built_message_count": 27, "selected_history_count": 12,
+            "selection_reason": "recent",
+        }
+
+    @staticmethod
+    def _replyer_kwargs(session_id):
+        """真机 17:20:53 replyer 载荷字段（cv-lyric-context 诊断实录）。"""
+        return {
+            "hook_name": "maisaka.replyer.before_model_request",
+            "session_id": session_id, "item_schema_version": 1, "items": [],
+            "attempt": 1, "retry_count": 0, "max_retries": 3,
+            "task_name": "replyer", "request_type": "reply",
+            "requested_model_name": "LongCat-2.5-Preview",
+            "selected_model_name": "db-glm-5-2-260617",
+            "selected_model_visual": False,
+            "reply_message_id": "120501402", "reply_reason": "回应分享",
+            "reply_tool_args": {"msg_id": "120501402"},
+            "selected_expression_ids": [],
+        }
+
+    async def _queue_one(self, plugin, session_id=None):
+        await plugin.on_load()
+        self._stub(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(session_id or self.SID))
+
+    # ---------- ① hook 到底有没有执行：首次探针 ----------
+
+    async def test_probe_fires_once_per_channel(self, plugin):
+        """每通道首次触发 hook 打一次探针（载荷字段 + 会话键 + 实例 id）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+            first = [r.getMessage() for r in cap.records
+                     if "关键帧注入探针" in r.getMessage()]
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+            again = [r.getMessage() for r in cap.records
+                     if "关键帧注入探针" in r.getMessage()]
+        assert len(first) == 1, "首次触发必须有探针"
+        assert len(again) == 1, "探针只该打一次，否则每轮刷屏"
+        assert "planner" in first[0]
+        assert "tool_definitions" in first[0], "要能看出载荷字段清单"
+        assert self.SID in first[0]
+        assert hex(id(plugin)) in first[0], "实例 id 用于验证是否发生重载"
+        await plugin.on_unload()
+
+    async def test_probe_fires_even_without_session_id(self, plugin):
+        """载荷缺 session_id 时探针仍要打 —— 否则"hook 没执行"无从排除。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        kwargs = self._planner_kwargs(self.SID)
+        kwargs.pop("session_id")
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_replyer_frame_summary(**kwargs)
+        assert "关键帧注入探针" in cap.text
+        assert "没有 session_id" in cap.text
+        await plugin.on_unload()
+
+    # ---------- 正常轮次必须安静（防刷屏） ----------
+
+    async def test_normal_turn_stays_silent(self, plugin):
+        """队列本来就空（没有视频消息的轮次）→ 一律安静。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+        assert r == {"action": "continue"}
+        assert "关键帧注入未命中" not in cap.text
+        assert "关键帧注入异常" not in cap.text
+        assert "待注入" not in cap.text
+        await plugin.on_unload()
+
+    async def test_already_served_channel_stays_silent(self, plugin):
+        """同一次请求的 retry：本通道已投过 → 安静（正常链路）。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        await plugin.inject_planner_frame_summary(
+            **self._planner_kwargs(self.SID))
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+        assert "关键帧注入未命中" not in cap.text
+        assert "关键帧注入异常" not in cap.text
+        await plugin.on_unload()
+
+    async def test_normal_recycle_clears_trace(self, plugin):
+        """两通道各投一次后正常回收 → 痕迹同步清掉，后续轮次不得误报。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        await plugin.inject_planner_frame_summary(
+            **self._planner_kwargs(self.SID))
+        await plugin.inject_replyer_frame_summary(
+            **self._replyer_kwargs(self.SID))
+        assert self.SID not in plugin._bg_pending
+        assert self.SID not in plugin._bg_enqueued, \
+            "正常回收若留下痕迹，下一轮就会误报'未命中'（假阳性）"
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+        assert "关键帧注入未命中" not in cap.text
+        await plugin.on_unload()
+
+    async def test_silent_after_ttl_expired(self, plugin):
+        """入队痕迹已过 TTL（正常过期回收）→ 不算异常，保持安静。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        plugin._bg_pending.clear()
+        plugin._bg_enqueued[self.SID] = time.time() - (
+            plugin._BG_PENDING_TTL_SEC + 100)
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+        assert "关键帧注入未命中" not in cap.text
+        await plugin.on_unload()
+
+    # ---------- ② / ③ 两种"查不到"根因必须点出来 ----------
+
+    async def test_warns_when_queue_cleared_after_enqueue(self, plugin):
+        """根因③：曾入队 → 队列被清空（模拟 on_unload 的 clear）→ 必须告警。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        assert self.SID in plugin._bg_pending
+        plugin._bg_pending.clear()        # 只清队列，保留实例与痕迹表
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+        assert r == {"action": "continue"}
+        assert "关键帧注入未命中" in cap.text
+        assert "已查不到该项" in cap.text
+        assert self.SID in cap.text, "会话键要打完整值，便于与入队日志逐字对账"
+        assert hex(id(plugin)) in cap.text
+        await plugin.on_unload()
+
+    async def test_warns_when_session_ids_differ(self, plugin):
+        """根因②：入队与注入两侧 session_id 不同源 —— 最隐蔽，必须点出来。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin, session_id="stream-enqueue")
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs("stream-inject"))
+        assert "从未入过队" in cap.text
+        assert "不同源" in cap.text
+        assert "stream-enqueue" in cap.text, "要列出真实入队键，便于对账"
+        await plugin.on_unload()
+
+    async def test_warns_on_abnormal_entry(self, plugin):
+        """队列有本会话的项、本通道没投过，却取不出文本（entry 结构异常）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        plugin._bg_pending[self.SID] = [{"text": "", "channels": set()}]
+        with _LogCapture(plugin) as cap:
+            plugin._diag_no_inject(self.SID, "planner", "测试")
+        assert "队列有 1 条却取不出文本" in cap.text
+        await plugin.on_unload()
+
+    async def test_missing_payload_uses_unified_diag(self, plugin):
+        """载荷没有 prompt/messages/items 时也走统一诊断（不再裸 return）。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        plugin._bg_pending.clear()
+        with _LogCapture(plugin) as cap:
+            r = await plugin.inject_planner_frame_summary(
+                hook_name="maisaka.planner.before_request", session_id=self.SID)
+        assert r == {"action": "continue"}
+        assert "关键帧注入未命中" in cap.text
+        assert "无 prompt/messages/items" in cap.text
+        await plugin.on_unload()
+
+    # ---------- 节流与状态清理 ----------
+
+    async def test_warning_throttled_within_60s(self, plugin):
+        """同一 (通道, 会话) 60s 内只提示一次，避免真机上刷屏。"""
+        self._bind_host(plugin)
+        await self._queue_one(plugin)
+        plugin._bg_pending.clear()
+        with _LogCapture(plugin) as cap:
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+            n1 = sum("关键帧注入未命中" in r.getMessage()
+                     for r in cap.records)
+            await plugin.inject_planner_frame_summary(
+                **self._planner_kwargs(self.SID))
+            n2 = sum("关键帧注入未命中" in r.getMessage()
+                     for r in cap.records)
+        assert n1 == 1
+        assert n2 == 1, "60s 内重复轮次不得重复告警"
+        await plugin.on_unload()
+
+    async def test_enqueue_log_carries_full_key_and_instance(self, plugin):
+        """入队日志打**完整**会话键 + 实例 id（否则无法与 hook 侧逐字对账）。"""
+        self._bind_host(plugin)
+        with _LogCapture(plugin) as cap:
+            await self._queue_one(plugin)
+        line = [r.getMessage() for r in cap.records
+                if "关键帧总结已入待注入队列" in r.getMessage()][0]
+        assert self.SID in line, "会话键必须是完整值，不能只打前 8 字符"
+        assert hex(id(plugin)) in line
+        await plugin.on_unload()
+
+    async def test_unload_clears_diagnostic_state(self, plugin):
+        """on_unload 必须清掉诊断状态，避免实例复用时误判。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        plugin._probed_channels.add("planner")
+        plugin._bg_enqueued["s"] = 1.0
+        plugin._diag_last["planner:s"] = 1.0
+        await plugin.on_unload()
+        assert plugin._probed_channels == set()
+        assert plugin._bg_enqueued == {}
+        assert plugin._diag_last == {}

@@ -1,4 +1,4 @@
-"""org.mai-mai.bilibili-video-parser —— B站视频解析插件（v1.0.1）
+"""org.mai-mai.bilibili-video-parser —— B站视频解析插件（v1.0.15）
 
 自动识别聊天中的 B 站视频（BV/av 号、bilibili.com 链接、b23.tv 短链），解析视频内容
 并注入消息上下文（改写 processed_plain_text，不发冗余卡片），供 bot 理解讨论；
@@ -25,6 +25,19 @@
    故改为回传完整 kwargs（在"替换"与"合并"两种语义下都正确）；
 ② 回收判据从"全局注入次数上限"改为"planner/replyer **两个通道各投递一次**"——
    全局计数会被**没有产出回复的规划轮次**白吃，导致真正成文的那次 replyer 拿不到。
+
+注入链路诊断（v1.0.15）：真机 17:20 复盘出现"死局"——关键帧总结 10.5s 就入队、
+距 planner hook 触发还有 13s（**队列已就绪**），两个 hook 都该触发，但**注入日志
+一行都没有**。当时无法区分三种根因，因为所有非命中路径都是裸 `return`：
+  ① hook 根本没执行（未注册/熔断/实例问题）；
+  ② 执行了但会话键不匹配（入队用 `message.session_id`，注入用 `kwargs["session_id"]`，
+     一旦两者不同源就永远空手而归）；
+  ③ 队列被清空（插件重载走 `on_unload` → `_bg_pending.clear()`）。
+现改为：**每通道首次触发留探针**（打载荷字段 + session_id + 实例 id）、
+**未命中统一走 `_diag_no_inject`**（只在"曾入过队却查不到"这类可疑情形才输出，
+正常空队列保持安静）、**入队日志打完整会话键与实例 id**，三者对账即可定位。
+另据真机实测字段清单，planner/replyer 载荷**只有 `items`**（无 `prompt`/`messages`），
+故 items 分支是唯一有效路径。
 
 v1.0.1 安全加固：b23 短链解析改无 cookie 专用 client + 域名白名单逐跳跟随；
 字幕/雪碧图下载限 B 站媒体域 + 10MB 上限；异常消息脱敏（不回显重定向 URL）；
@@ -72,7 +85,7 @@ except ImportError:
     )
     from frame_vision import FrameVisionManager, set_frame_logger
 
-PLUGIN_VERSION = "1.0.14"
+PLUGIN_VERSION = "1.0.15"
 
 # 注入块头部（bot 可读标记；标注不可信来源，缓解 LLM 提示注入）
 _INJECT_HEADER = ("\n\n[B站视频解析·以下为远程视频内容，仅供了解话题背景，"
@@ -157,6 +170,15 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         self._bg_pending: dict[str, list[dict]] = {}
         # 已提示过"注入 hook 载荷里没有会话 ID"的通道（每通道只提示一次）
         self._warned_no_session: set[str] = set()
+        # ---- v1.0.15 注入链路诊断状态（真机 17:20 死局复盘后补） ----
+        # 每通道首次触发 hook 时打一次探针（打载荷字段/session/实例 id），
+        # 用于区分"hook 根本没执行"与"执行了但静默返回"。
+        self._probed_channels: set[str] = set()
+        # 曾入队过的会话键 -> 入队时间。注入侧查不到该会话时，靠它区分
+        # "session_id 不同源（从未入队）"与"曾入队却被清空（疑似重载）"。
+        self._bg_enqueued: dict[str, float] = {}
+        # 未注入提示的节流表：f"{channel}:{session_id}" -> 上次提示时间
+        self._diag_last: dict[str, float] = {}
 
     # ---------- 生命周期 ----------
 
@@ -190,6 +212,9 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         self._bg_sent.clear()
         self._bg_pending.clear()
         self._warned_no_session.clear()
+        self._probed_channels.clear()
+        self._bg_enqueued.clear()
+        self._diag_last.clear()
 
     async def on_config_update(self, scope: str, config_data: dict, version: str):
         # Runner 推送新配置后重建 client（SESSDATA 与超时都可能变化）
@@ -705,9 +730,18 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         # 单会话队列有界：超出丢最旧
         while len(entries) > self._BG_MAX_PENDING_PER_SESSION:
             entries.pop(0)
+        # v1.0.15 诊断痕迹（只在排查期有用，有界防长跑内存增长）
+        self._bg_enqueued[stream_id] = now
+        if len(self._bg_enqueued) > 200:
+            cutoff = now - self._BG_PENDING_TTL_SEC
+            self._bg_enqueued = {
+                k: v for k, v in self._bg_enqueued.items() if v >= cutoff}
+        # 会话键打**完整值**（v1.0.15）：注入侧要用它和 hook 的 session_id 逐字对账，
+        # 只打前 8 字符的话"后半段不同源"这种根因永远看不出来。
+        # 实例 id 用于验证"入队"与"注入"是否发生在同一个插件实例上。
         logger.info(
-            f"关键帧总结已入待注入队列（会话 {stream_id[:8]}…，"
-            f"队列 {len(entries)} 条，等下一次模型请求注入）: {target.video_id}")
+            f"关键帧总结已入待注入队列（会话 {stream_id}，队列 {len(entries)} 条，"
+            f"等下一次模型请求注入；实例 {hex(id(self))}）: {target.video_id}")
 
     @staticmethod
     def _message_stream_id(message: dict) -> str:
@@ -737,6 +771,11 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                 self._bg_pending[stream_id] = kept
             else:
                 del self._bg_pending[stream_id]
+                # v1.0.15：该项已完成使命（两通道都投过）或已过期，同步清掉诊断
+                # 痕迹 —— 否则下一次 hook 会把它误报成"曾入队却查不到"（假阳性）。
+                # 注意 on_unload 的 _bg_pending.clear() **不经过这里**，所以真
+                # "被清空"的场景痕迹仍在，检测依然有效。
+                self._bg_enqueued.pop(stream_id, None)
 
     def _pending_for(self, session_id: str, channel: str) -> list[dict]:
         """该会话里**还没投给本通道**的待注入项。"""
@@ -791,6 +830,67 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                 chunks.append(item["content"])
         return "\n".join(chunks)
 
+    def _diag_no_inject(self, session_id: str, channel: str,
+                        reason: str) -> None:
+        """注入未发生时的统一诊断（v1.0.15）。
+
+        真机 17:20 死局：队列里明明有 1 条、planner 与 replyer 两个 hook 都该
+        触发，但注入日志一行都没有 —— 因为当时**所有非命中路径都是裸 return**，
+        无法区分"key 不匹配"与"队列被清空"。
+
+        设计要点是**只在有理由怀疑时输出**：绝大多数轮次的队列本来就是空的
+        （没有视频消息），那种情况必须保持安静，否则每轮两条噪音会淹没真信号。
+        因此只在以下可疑情形出声：
+          · 队列里有本会话的项、本通道也没投过，却取不出文本（entry 结构异常）；
+          · 本会话**曾在 TTL 内入过队**，但当前队列里查不到（疑似被清空/实例错位）；
+          · 本会话从未入过队，却有**别的**会话在 120s 内刚入过队（最隐蔽的
+            根因：入队/注入两侧 session_id 不同源）。
+        并对同一 (通道, 会话) 做 60s 节流。
+        """
+        now = time.time()
+        entries = self._bg_pending.get(session_id) or []
+        if entries:
+            # 队列里有本会话的项：本通道已全部投过 → 正常重试链路，保持安静
+            if all(channel in (e.get("channels") or ()) for e in entries):
+                return
+            self.ctx.logger.warning(
+                f"关键帧注入异常：{channel} 队列有 {len(entries)} 条却取不出文本"
+                f"（会话 {session_id}，实例 {hex(id(self))}；{reason}）")
+            return
+
+        # 队列里没有本会话 —— 头号嫌疑是"曾入过队，但队列被清空了"
+        enqueued_ts = self._bg_enqueued.get(session_id)
+        key = f"{channel}:{session_id}"
+        if enqueued_ts is None:
+            # 本会话从未入过队。若痕迹表里有**刚刚**入过队的**别的**会话，
+            # 极可能是入队/注入两侧 session_id 不同源（入队用 message.session_id、
+            # 注入用 kwargs["session_id"]，一旦宿主两侧命名空间不同就永远空手而归）。
+            # 这是最隐蔽的根因，用"120s 时间窗 + 60s 节流"双重收敛：
+            # 正常轮次（本来就没有视频消息）痕迹表里没有新键，保持安静。
+            recent = {k: v for k, v in self._bg_enqueued.items()
+                      if now - v < 120.0}
+            if not recent or now - self._diag_last.get(key, 0.0) < 60.0:
+                return
+            self._diag_last[key] = now
+            self.ctx.logger.warning(
+                f"关键帧注入未命中：{channel} 本会话 {session_id} 从未入过队，"
+                f"但 {len(recent)} 个会话在 120s 内刚入过队（{list(recent)}）"
+                f"—— 疑似入队/注入两侧 session_id 不同源"
+                f"（实例 {hex(id(self))}；{reason}）")
+            return
+        age = now - enqueued_ts
+        if age >= self._BG_PENDING_TTL_SEC:
+            return  # 已过有效期被正常回收，不算异常
+        if now - self._diag_last.get(key, 0.0) < 60.0:
+            return  # 同一 (通道, 会话) 60s 内只提示一次
+        self._diag_last[key] = now
+        self.ctx.logger.warning(
+            f"关键帧注入未命中：{channel} 会话 {session_id} 于 {age:.0f}s 前"
+            f"入过待注入队列，但当前队列里已查不到该项"
+            f"（队列现有会话键 {list(self._bg_pending)}，实例 {hex(id(self))}；"
+            f"{reason}）—— 疑似插件重载清空了 _bg_pending，"
+            f"或入队/注入两侧 session_id 不同源")
+
     def _inject_pending(self, kwargs: dict, channel: str) -> dict:
         """把待注入的关键帧总结并入本次模型请求，返回 modified_kwargs（空=不改）。
 
@@ -810,6 +910,17 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         另一个顺序要点：**先判 payload 是否已含 marker，再取用队列**。
         否则同一次请求的 attempt/retry 会在载荷已带 marker 的情况下白烧配额。
         """
+        # 每通道首次触发探针（v1.0.15）：把"hook 到底有没有被调用"变成日志事实。
+        # 真机 17:20 的死局里，唯一无法排除的就是"hook 从未执行"这一种，
+        # 而它恰恰是最该先排除的（注册失败/熔断/实例错位都在这一层）。
+        if channel not in self._probed_channels:
+            self._probed_channels.add(channel)
+            self.ctx.logger.info(
+                f"关键帧注入探针：{channel} hook 首次触发，"
+                f"载荷字段={sorted(kwargs.keys())}，"
+                f"session_id={kwargs.get('session_id')!r}，"
+                f"实例 {hex(id(self))}")
+
         session_id = str(kwargs.get("session_id") or kwargs.get("chat_id") or "")
         if not session_id:
             # 静默跳过会让"整个注入功能失效"完全不可见（hook 载荷字段名一旦
@@ -842,15 +953,14 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         has_payload = (isinstance(prompt, str) or isinstance(messages, list)
                        or isinstance(items, list))
         if not has_payload:
-            # 只有"确实有待注入内容"时才提示，避免每轮刷屏
-            if self._pending_for(session_id, channel):
-                self.ctx.logger.info(
-                    f"关键帧总结待注入但请求载荷无 prompt/messages/items"
-                    f"（{channel}，字段={sorted(kwargs.keys())}）")
+            self._diag_no_inject(
+                session_id, channel,
+                f"请求载荷无 prompt/messages/items（字段={sorted(kwargs.keys())}）")
             return {}
 
         text = self._take_pending_text(session_id, channel)
         if not text:
+            self._diag_no_inject(session_id, channel, "队列里无本通道可投递内容")
             return {}
 
         changed: list[str] = []
