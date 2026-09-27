@@ -14,6 +14,11 @@
 不额外发消息，bot 后续思考即可看到视频画面内容）；开关 trigger.enable_frame_vision_in_hook
 默认开。/bili 与 Tool 走 150s 预算路径，关键帧同步跑。
 
+后台链路可观测性（v1.0.13）：真机 16:16 复盘发现"从孵化到入队全程无日志"，
+任务一旦卡住/静默跳过，日志里既看不到是否孵化、也看不到卡在哪一级。现改为
+**每级跳过都留痕**（配置关/视觉管理器缺失/冷却/时长不足/雪碧图缺失/VLM 空）
++ 每级耗时，并用解析后的真实 video_id 统一日志与去重键。
+
 v1.0.1 安全加固：b23 短链解析改无 cookie 专用 client + 域名白名单逐跳跟随；
 字幕/雪碧图下载限 B 站媒体域 + 10MB 上限；异常消息脱敏（不回显重定向 URL）；
 注入块标注不可信来源（缓解 LLM 提示注入）。
@@ -60,7 +65,7 @@ except ImportError:
     )
     from frame_vision import FrameVisionManager, set_frame_logger
 
-PLUGIN_VERSION = "1.0.12"
+PLUGIN_VERSION = "1.0.13"
 
 # 注入块头部（bot 可读标记；标注不可信来源，缓解 LLM 提示注入）
 _INJECT_HEADER = ("\n\n[B站视频解析·以下为远程视频内容，仅供了解话题背景，"
@@ -143,6 +148,8 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         # 后台关键帧总结的待注入队列：stream_id -> [entry, ...]
         # entry = {"video_id", "title", "text", "ts", "injected"}
         self._bg_pending: dict[str, list[dict]] = {}
+        # 已提示过"注入 hook 载荷里没有会话 ID"的通道（每通道只提示一次）
+        self._warned_no_session: set[str] = set()
 
     # ---------- 生命周期 ----------
 
@@ -175,6 +182,7 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
         self._bg_tasks.clear()
         self._bg_sent.clear()
         self._bg_pending.clear()
+        self._warned_no_session.clear()
 
     async def on_config_update(self, scope: str, config_data: dict, version: str):
         # Runner 推送新配置后重建 client（SESSDATA 与超时都可能变化）
@@ -513,12 +521,27 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
 
     def _spawn_background_frame_vision(self, target: VideoTarget,
                                        message: dict) -> None:
-        """为已注入的视频孵化后台关键帧任务（不阻塞 hook 返回）。"""
+        """为已注入的视频孵化后台关键帧任务（不阻塞 hook 返回）。
+
+        v1.0.13：每个静默 return 都补一条日志 —— 真机 16:16 复盘时，
+        后台链路"孵化→解析→信息→雪碧图→VLM→入队"全段无日志，导致既无法
+        判断任务是否孵化，也无法判断卡在哪一级，只能靠猜。排查成本高于日志噪音。
+        """
+        logger = self.ctx.logger
         if not self.config.parse.enable_frame_vision:
+            logger.info(
+                f"后台关键帧跳过：parse.enable_frame_vision=off"
+                f"（{target.video_id}）")
             return
         if not self.config.trigger.enable_frame_vision_in_hook:
+            logger.info(
+                f"后台关键帧跳过：trigger.enable_frame_vision_in_hook=off"
+                f"（{target.video_id}）")
             return
         if self._vision is None:
+            logger.warning(
+                f"后台关键帧跳过：视觉管理器未初始化（{target.video_id}）"
+                f"—— on_load 未执行或已 unload")
             return
         key = target.cache_key
         now = time.time()
@@ -528,43 +551,84 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
                 k: v for k, v in self._bg_sent.items() if now - v < 1800
             }
         if now - self._bg_sent.get(key, 0.0) < self._BG_COOLDOWN_SEC:
+            logger.info(
+                f"后台关键帧跳过：同视频 {self._BG_COOLDOWN_SEC // 60} 分钟内"
+                f"已识别过（{target.video_id}）")
             return
         self._bg_sent[key] = now
         task = asyncio.create_task(self._bg_frame_vision_task(target, message))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        logger.info(
+            f"关键帧后台任务已孵化（解析→信息→雪碧图→VLM→入队）:"
+            f" {target.video_id}")
 
     async def _bg_frame_vision_task(self, target: VideoTarget,
                                     message: dict) -> None:
-        """后台关键帧识别 + 宿主总结 → 入待注入队列（不阻塞、不发消息）。"""
+        """后台关键帧识别 + 宿主总结 → 入待注入队列（不阻塞、不发消息）。
+
+        v1.0.13 两处修正：
+        ① 每级留痕 + 耗时（见 docstring 顶部的可观测性说明）；
+        ② 解析后按**真实 video_id** 做权威去重 —— b23 短码与 BV 链接指向
+           同一视频时 cache_key 不同（`b23:xxx#p1` vs `bvxxx#p1`），只用原始
+           target 去重会漏判，白跑一次 VLM。
+        """
         logger = self.ctx.logger
+        t0 = time.monotonic()
+        stage = "解析短链"
         try:
             # 先解析短链（主循环收集的是原始 target，b23: 形态直接喂
             # view 接口会 -400，真机 13:52 实测）
             real_target = await self._client.resolve_target(target)
+            vid = real_target.video_id or target.video_id
+            raw_key = target.cache_key
+            key = real_target.cache_key
+            now = time.time()
+            # 权威去重：raw 与 resolved 不同（同视频的另一种链接形态）时，
+            # _spawn 里按原始 key 记的冷却拦不住，这里再拦一次
+            if key != raw_key and \
+                    now - self._bg_sent.get(key, 0.0) < self._BG_COOLDOWN_SEC:
+                logger.info(
+                    f"后台关键帧跳过：同视频近期已识别（另一链接形态）: {vid}")
+                return
+            self._bg_sent[key] = now
+            stage = "取视频信息"
             info = await self._client.get_video_info(real_target)
-            if int(info.get("duration") or 0) < int(
-                    self.config.parse.min_video_duration_sec or 60):
-                return  # 短视频不值得跑关键帧
+            min_dur = int(self.config.parse.min_video_duration_sec or 60)
+            duration = int(info.get("duration") or 0)
+            if duration < min_dur:
+                logger.info(
+                    f"后台关键帧跳过：时长 {duration}s < 门槛 {min_dur}s: {vid}")
+                return
+            stage = "取雪碧图"
             shot = await self._client.get_videoshot(info)
             if not shot:
+                logger.info(
+                    f"后台关键帧跳过：雪碧图未取到（无 cid 或接口受限）: {vid}")
                 return
+            stage = "VLM 识别"
             summary = await self._vision.analyze(
                 info, shot, self._client, shot.get("image_urls") or [])
             if not summary:
-                logger.info(f"关键帧后台识别未产出结果: {target.video_id}")
+                logger.info(f"关键帧后台识别未产出结果（VLM 返回空）: {vid}")
                 return
+            stage = "入队"
             title = str(info.get("title") or "B站视频")
             # 总结源自远程视频画面，带防注入声明；长度封顶避免撑爆上下文
             body = summary if len(summary) <= self._BG_SUMMARY_MAX_CHARS \
                 else summary[: self._BG_SUMMARY_MAX_CHARS] + "…"
-            self._queue_context_summary(
-                message, target, title, body)
+            # 传 real_target：队列与日志统一用真实 BV 号，与 L1/L2 的
+            # `视频解析命中 …` 日志同键，可直接 grep 同一条视频
+            self._queue_context_summary(message, real_target, title, body)
+            logger.info(
+                f"关键帧后台任务完成（耗时 {time.monotonic() - t0:.1f}s）: {vid}")
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning(
-                f"关键帧后台任务失败: {target.video_id}", exc_info=True)
+                f"关键帧后台任务失败（阶段：{stage}，"
+                f"耗时 {time.monotonic() - t0:.1f}s）: {target.video_id}",
+                exc_info=True)
 
     # ---------- 后台总结 → 上下文注入（v1.0.12：不发消息） ----------
 
@@ -675,34 +739,50 @@ class BilibiliVideoParserPlugin(MaiBotPlugin):
 
         兼容三种载荷形态（同 cv_lyric_context 双链路注入）：
         prompt（str）／ messages（list）／ items（Context Item 快照列表）。
+
+        顺序很关键：**先判 payload 是否已含 marker，再取用队列**。
+        v1.0.12 是"先取用后判重"，于是同一次请求的 attempt/retry 会在
+        载荷已带 marker 的情况下白烧一次注入计数（`_BG_MAX_INJECT=2`），
+        把 replyer 那一格挤掉 —— 表现为 replyer 看不到画面内容。
         """
         session_id = str(kwargs.get("session_id") or kwargs.get("chat_id") or "")
         if not session_id:
+            # 静默跳过会让"整个注入功能失效"完全不可见（hook 载荷字段名一旦
+            # 变化，这里会永远空手而归且毫无征兆）——每通道只提示一次防刷屏
+            if channel not in self._warned_no_session:
+                self._warned_no_session.add(channel)
+                self.ctx.logger.warning(
+                    f"关键帧注入：{channel} 请求里没有 session_id/chat_id，"
+                    f"注入被跳过（本通道只提示一次；"
+                    f"载荷字段={sorted(kwargs.keys())}）")
             return {}
+
+        prompt = kwargs.get("prompt")
+        messages = kwargs.get("messages")
+        items = kwargs.get("items")
+
+        # 判重（本轮载荷已注入过 → 直接放行，不消耗注入计数）
+        if isinstance(prompt, str) and _BG_INJECT_MARKER in prompt:
+            return {}
+        if isinstance(messages, list) and any(
+                isinstance(m, dict)
+                and _BG_INJECT_MARKER in str(m.get("content") or "")
+                for m in messages):
+            return {}
+        if isinstance(items, list) and _BG_INJECT_MARKER in self._item_texts(items):
+            return {}
+
         text = self._take_pending_text(session_id)
         if not text:
             return {}
 
         modified: dict = {}
-        # 形态 1：planner 请求带 prompt 字符串
-        prompt = kwargs.get("prompt")
         if isinstance(prompt, str):
-            if _BG_INJECT_MARKER in prompt:
-                return {}
             modified["prompt"] = f"{prompt}\n\n{text}"
-        # 形态 2：messages 列表
-        messages = kwargs.get("messages")
         if isinstance(messages, list):
-            if any(isinstance(m, dict) and _BG_INJECT_MARKER in str(
-                    m.get("content") or "") for m in messages):
-                return {}
             modified["messages"] = list(messages) + [
                 {"role": "system", "content": text}]
-        # 形态 3：items（1.3.0 实测路径）
-        items = kwargs.get("items")
         if isinstance(items, list):
-            if _BG_INJECT_MARKER in self._item_texts(items):
-                return {}
             modified["items"] = list(items) + [self._build_system_item(text)]
             modified["item_schema_version"] = kwargs.get(
                 "item_schema_version", CONTEXT_ITEM_SCHEMA_VERSION)

@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 import sys
 import time
 import types
@@ -1287,4 +1288,344 @@ class TestV112ContextInject:
         assert "关键帧内容" in r["modified_kwargs"]["items"][-1]["parts"][0]["text"]
         # 全程没有主动发消息
         assert host.calls_of("send.text") == []
+        await plugin.on_unload()
+
+
+# ── v1.0.13：后台链路可观测性 / 解析后去重 / 注入计数不白烧 ─────
+
+class _LogCapture:
+    """把插件 logger 的记录收进 list。
+
+    不用 pytest caplog：插件 logger 的 level 由外部（真机是 Host）设定，
+    若为 WARNING 会让 INFO 记录在传播前就被丢弃，断言静默失败。
+    """
+
+    def __init__(self, plugin):
+        self.records: list = []
+        self._logger = plugin.ctx.logger
+        self._handler = logging.Handler()
+        self._handler.emit = self.records.append
+
+    def __enter__(self):
+        self._level = self._logger.level
+        self._logger.addHandler(self._handler)
+        self._logger.setLevel(logging.DEBUG)
+        return self
+
+    def __exit__(self, *exc):
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._level)
+        return False
+
+    @property
+    def text(self) -> str:
+        return "\n".join(r.getMessage() for r in self.records)
+
+
+class FormResolvingClient(FakeBiliClient):
+    """把 b23 短码解析成 BV 号的替身（模拟真实 resolve_target），
+    并记录雪碧图请求次数（= VLM 前的必要步骤，用来证明去重生效）。"""
+
+    def __init__(self, mapping: dict):
+        super().__init__()
+        self.mapping = mapping
+        self.videoshot_hits = 0
+
+    async def resolve_target(self, target):
+        return VideoTarget(self.mapping.get(target.video_id, target.video_id),
+                           page=target.page)
+
+    async def get_video_info(self, target):
+        return {"bvid": target.video_id, "cid": 1, "title": "某长视频",
+                "duration": 300, "owner_mid": 5, "desc": "", "owner": "UP",
+                "view": 1, "danmaku": 0, "like": 0, "coin": 0,
+                "pages": 1, "page": 1}
+
+    async def get_videoshot(self, info):
+        self.videoshot_hits += 1
+        return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+
+class TestV113BackgroundObservability:
+    """真机 16:16 复盘：后台链路"孵化→解析→信息→雪碧图→VLM→入队"全段无日志，
+    日志里既看不出任务是否孵化，也看不出卡在哪一级（只能靠猜）。
+
+    v1.0.13 要求：每一级跳过都留痕；解析后用真实 video_id 统一日志与去重键；
+    marker 判重必须在"取用队列"之前，否则重试会白烧注入计数。
+    """
+
+    def _bind_host(self, plugin):
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
+        return host
+
+    def _stub(self, plugin, vision_result="关键帧内容", mapping=None,
+              duration=300, shot=True):
+        client = FormResolvingClient(mapping or {})
+        client._force_duration = duration
+        client._force_shot = shot
+
+        async def _info(target):
+            return {"bvid": target.video_id, "cid": 1, "title": "某长视频",
+                    "duration": duration, "owner_mid": 5, "desc": "",
+                    "owner": "UP", "view": 1, "danmaku": 0, "like": 0,
+                    "coin": 0, "pages": 1, "page": 1}
+
+        async def _shot(info):
+            client.videoshot_hits += 1
+            return {"image_urls": ["http://i0.hdslb.com/x.jpg"]} if shot else None
+
+        client.get_video_info = _info
+        client.get_videoshot = _shot
+        plugin._client = client
+
+        vision_calls = {"n": 0}
+
+        class FakeVision:
+            async def analyze(self, info, shot_data, cli, urls):
+                vision_calls["n"] += 1
+                return vision_result
+
+        plugin._vision = FakeVision()
+        return client, vision_calls
+
+    @staticmethod
+    def _msg(session_id="stream-1"):
+        return {"session_id": session_id,
+                "message_info": {"group_info": {"group_id": 1},
+                                 "user_info": {"user_id": 456}}}
+
+    # ---------- 孵化阶段留痕 ----------
+
+    async def test_spawn_logs_when_parse_flag_off(self, plugin):
+        """parse.enable_frame_vision=off → 留痕说明跳过原因。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        plugin.config.parse.enable_frame_vision = False
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_tasks == set()
+        assert "parse.enable_frame_vision=off" in cap.text
+        await plugin.on_unload()
+
+    async def test_spawn_logs_when_hook_flag_off(self, plugin):
+        """trigger.enable_frame_vision_in_hook=off → 留痕说明跳过原因。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        plugin.config.trigger.enable_frame_vision_in_hook = False
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_tasks == set()
+        assert "enable_frame_vision_in_hook=off" in cap.text
+        await plugin.on_unload()
+
+    async def test_spawn_logs_when_vision_manager_missing(self, plugin):
+        """视觉管理器缺失（on_load 未跑/已 unload）→ warning，不再静默。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        plugin._vision = None
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_tasks == set()
+        assert "视觉管理器未初始化" in cap.text
+        await plugin.on_unload()
+
+    async def test_spawn_logs_cooldown_and_hatch(self, plugin):
+        """首次孵化留痕；冷却期内二次孵化留痕说明原因。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        target = VideoTarget("BV1xx411c7XZ")
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(target, self._msg())
+            assert "关键帧后台任务已孵化" in cap.text
+            for t in list(plugin._bg_tasks):
+                await t
+            plugin._spawn_background_frame_vision(target, self._msg())
+        assert "分钟内已识别过" in cap.text
+        await plugin.on_unload()
+
+    # ---------- 任务各级留痕 ----------
+
+    async def test_task_logs_duration_skip(self, plugin):
+        """时长不足门槛 → 留痕（不再静默 return）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin, duration=30)
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_pending == {}
+        assert "时长 30s < 门槛 60s" in cap.text
+        await plugin.on_unload()
+
+    async def test_task_logs_videoshot_miss(self, plugin):
+        """雪碧图取不到 → 留痕。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin, shot=False)
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_pending == {}
+        assert "雪碧图未取到" in cap.text
+        await plugin.on_unload()
+
+    async def test_task_logs_vlm_empty(self, plugin):
+        """VLM 返回空 → 留痕。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin, vision_result="")
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_pending == {}
+        assert "VLM 返回空" in cap.text
+        await plugin.on_unload()
+
+    async def test_task_logs_completion_with_elapsed(self, plugin):
+        """成功路径留痕：完成 + 耗时。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert "关键帧后台任务完成" in cap.text
+        assert "耗时" in cap.text
+        await plugin.on_unload()
+
+    async def test_task_logs_failed_stage(self, plugin):
+        """异常留痕：带失败阶段名（等价于"卡在哪一级"的答案）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        client, _ = self._stub(plugin)
+
+        async def _boom(info):
+            raise RuntimeError("雪碧图接口炸了")
+
+        client.get_videoshot = _boom
+        with _LogCapture(plugin) as cap:
+            await plugin._bg_frame_vision_task(
+                VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert "关键帧后台任务失败" in cap.text
+        assert "阶段：取雪碧图" in cap.text
+        await plugin.on_unload()
+
+    # ---------- 解析后按真实 video_id 去重 / 统一日志键 ----------
+
+    async def test_queue_entry_uses_resolved_video_id(self, plugin):
+        """b23 短码入队时记的是解析后的真实 BV 号（与 L1/L2 日志同键可 grep）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin, mapping={"b23:AbCdEf9x": "BV1xx411c7XZ"})
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(
+                VideoTarget("b23:AbCdEf9x"), self._msg())
+            for t in list(plugin._bg_tasks):
+                await t
+        entry = plugin._bg_pending["stream-1"][0]
+        assert entry["video_id"] == "BV1xx411c7XZ"
+        # 孵化发生在解析之前，只有原始短码可记 —— 如实记录
+        hatched = [r.getMessage() for r in cap.records
+                   if "已孵化" in r.getMessage()]
+        assert hatched and "b23:AbCdEf9x" in hatched[0]
+        # 解析之后的各级日志统一用真实 BV 号
+        after = [r.getMessage() for r in cap.records
+                 if "已孵化" not in r.getMessage()]
+        assert after, "应有入队/完成日志"
+        assert all("BV1xx411c7XZ" in m for m in after), after
+        await plugin.on_unload()
+
+    async def test_cross_form_dedup_avoids_second_vlm(self, plugin):
+        """同一视频先以 BV 链接、后以 b23 短链分享 → 第二次不再跑 VLM。
+
+        v1.0.12 只用原始 target 的 cache_key 去重，两种链接形态 key 不同
+        （`b23:xxx#p1` vs `bvxxx#p1`）→ 漏判，白跑一次雪碧图+VLM。
+        """
+        self._bind_host(plugin)
+        await plugin.on_load()
+        client, vision_calls = self._stub(
+            plugin, mapping={"b23:AbCdEf9x": "BV1xx411c7XZ"})
+        # 第一次：显式 BV 链接
+        plugin._spawn_background_frame_vision(
+            VideoTarget("BV1xx411c7XZ"), self._msg())
+        for t in list(plugin._bg_tasks):
+            await t
+        assert client.videoshot_hits == 1
+        # 第二次：同一视频的 b23 短链
+        with _LogCapture(plugin) as cap:
+            plugin._spawn_background_frame_vision(
+                VideoTarget("b23:AbCdEf9x"), self._msg())
+            for t in list(plugin._bg_tasks):
+                await t
+        assert client.videoshot_hits == 1, "同一视频不应重复跑雪碧图+VLM"
+        assert vision_calls["n"] == 1
+        assert "另一链接形态" in cap.text
+        assert len(plugin._bg_pending["stream-1"]) == 1
+        await plugin.on_unload()
+
+    # ---------- 注入侧：缺会话 ID 可见化 + 注入计数不白烧 ----------
+
+    async def test_inject_warns_once_when_session_id_missing(self, plugin):
+        """hook 载荷无 session_id/chat_id → 提示一次（否则整个功能静默失效）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        with _LogCapture(plugin) as cap:
+            for _ in range(3):
+                r = await plugin.inject_planner_frame_summary(items=[])
+                assert r == {"action": "continue"}
+        hits = [m for m in cap.records
+                if "没有 session_id" in m.getMessage()]
+        assert len(hits) == 1, "同一通道只应提示一次，避免每轮刷屏"
+        await plugin.on_unload()
+
+    async def test_marker_check_does_not_burn_inject_count(self, plugin):
+        """载荷已含 marker 时不得消耗注入计数（重试场景）。
+
+        v1.0.12 是"先取用后判重"，重试会把 `_BG_MAX_INJECT=2` 的两格
+        烧掉一格甚至两格，导致 replyer 拿不到内容。
+        """
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert plugin._bg_pending["stream-1"][0]["injected"] == 0
+        items = [{"item_type": "SystemMessageItem", "meta": {},
+                  "parts": [{"type": "text", "text": "[B站关键帧总结·旧]"}]}]
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=items)
+        assert r == {"action": "continue"}
+        assert plugin._bg_pending["stream-1"][0]["injected"] == 0, \
+            "判重应在取用之前，重试不得白烧注入计数"
+        # 去掉 marker 后仍可正常注入
+        r2 = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert r2.get("modified_kwargs")
+        assert plugin._bg_pending["stream-1"][0]["injected"] == 1
+        await plugin.on_unload()
+
+    async def test_planner_and_replyer_both_get_one_turn(self, plugin):
+        """一条总结正好够 planner + replyer 各注入一次（_BG_MAX_INJECT=2）。"""
+        self._bind_host(plugin)
+        await plugin.on_load()
+        self._stub(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg())
+        p = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        r = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", items=[])
+        assert p.get("modified_kwargs") and r.get("modified_kwargs")
+        # 用尽 → 后续不再注入
+        assert plugin._bg_pending.get("stream-1") in (None, [])
         await plugin.on_unload()
