@@ -108,7 +108,11 @@ def extract_targets_from_text(text: str) -> list[tuple[str, str]]:
             seen.add(av)
             found.append((av, "av"))
     for m in _B23_RE.finditer(text):
-        found.append((m.group(1), "b23"))
+        code = m.group(1)
+        if code in seen:
+            continue  # 1.3.0 卡片链接在 processed+raw 各出现一次，去重（v1.0.9）
+        seen.add(code)
+        found.append((code, "b23"))
     return found
 
 

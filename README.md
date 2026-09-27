@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.8。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.9。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,20 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.9 修复：双注入真根因 + 后台任务 -400
+
+- **双注入真根因（13:52 真机）**：1.3.0 卡片链接在 processed 与 raw text 段**各出现一次**，
+  `extract_targets_from_text` 的 b23 分支没有去重 → 同一链接提取两次 → 主循环
+  第二次缓存命中同块（幂等守卫检查的正文在循环结束后才写入，拦不住）→ 双块一次写入。
+  修复：b23 提取加 seen 去重 + 循环内块级 set 去重 + **视频粒度 5 分钟注入窗**
+  （`_injected_recently`，防双 hook/消息副本场景）。
+- **后台任务 -400**：主循环收集的是 resolve 前的原始 target（`b23:xxx`），后台任务
+  直接喂 view 接口 → -400 请求错误。修复：`_bg_frame_vision_task` 先 `resolve_target`。
+- **L1 -101 账号未登录排查指引**：接口与签名已正确（v1.0.7），-101 说明 SESSDATA
+  无效——检查 config.toml 的 `credential.sessdata` 是否完整复制（含 `%2C` 的完整值，
+  无首尾空格/引号）、是否过期（重新从浏览器取）。真机运行
+  `python tests/probe_conclusion.py <BV号>` 可直接看 nav 登录态验证。
 
 ## v1.0.8 功能：关键帧识别后台补发（不阻塞消息流）
 

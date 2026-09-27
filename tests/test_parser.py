@@ -947,3 +947,69 @@ class TestV108BackgroundFrameVision:
         assert len(api_calls) == 1
         assert "关键帧看到的内容" in api_calls[0][1]["message"][0]["data"]["text"]
         await plugin.on_unload()
+
+
+# ── v1.0.9 修复项回归：b23 去重 / 后台 resolve / 时间窗 ───────
+
+class TestV109DedupAndBgResolve:
+    """真机 13:52 三连：1.3.0 卡片链接在 processed+raw 各出现一次
+    → b23 未去重 → 同块注入两遍；后台任务用原始 b23 target 调 view → -400。"""
+
+    def test_extract_b23_dedup(self):
+        """同一 b23 短码在拼接文本出现两次只提取一次。"""
+        text = ("链接: https://b23.tv/7iolO6W[image]\n"
+                "链接: https://b23.tv/7iolO6W")
+        hits = plugin_module.extract_targets_from_text(text)
+        b23_hits = [h for h in hits if h[1] == "b23"]
+        assert len(b23_hits) == 1
+        assert b23_hits[0][0] == "7iolO6W"
+
+    async def test_bg_task_resolves_b23_first(self, plugin):
+        """后台任务对 b23 目标先 resolve 再取信息（否则 view -400）。"""
+        await plugin.on_load()
+        api_calls: list = []
+        # 复用 TestV108 的 mock 组装
+        TestV108BackgroundFrameVision()._make_plugin(plugin, api_calls)
+        resolve_calls: list = []
+
+        class ResolvingClient(FakeBiliClient):
+            async def resolve_target(self, target):
+                resolve_calls.append(target.video_id)
+                return VideoTarget("BV1LXwyzkEqo")
+
+            async def get_videoshot(self, info):
+                return {"image_urls": ["http://i0.hdslb.com/x.jpg"]}
+
+            async def get_video_info(self, tgt):
+                assert tgt.video_id == "BV1LXwyzkEqo"  # 必须是解析后的 BV
+                return {"bvid": "BV1LXwyzkEqo", "cid": 1, "title": "T",
+                        "duration": 300, "owner_mid": 5, "desc": "",
+                        "owner": "UP", "view": 1, "danmaku": 0, "like": 0,
+                        "coin": 0, "pages": 1, "page": 1}
+
+        plugin._client = ResolvingClient()
+        message = {"processed_plain_text": "x",
+                   "message_info": {"group_info": {"group_id": 1},
+                                    "user_info": {}}}
+        await plugin._bg_frame_vision_task(VideoTarget("b23:7iolO6W"), message)
+        assert resolve_calls == ["b23:7iolO6W"]
+        assert api_calls and "关键帧看到的内容" in \
+            api_calls[0][1]["message"][0]["data"]["text"]
+        await plugin.on_unload()
+
+    async def test_time_window_dedup_blocks_reinject(self, plugin):
+        """5 分钟内同视频第二次 hook 调用不重复注入（防双 hook 副本）。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "时间窗验证", "outline": []})
+        text = "https://b23.tv/AbCdEf9x"
+        m1 = {"message_id": "tw-1", "processed_plain_text": text,
+              "message_info": {}}
+        await plugin.on_incoming_message(message=m1)
+        assert m1["processed_plain_text"].count("时间窗验证") == 1
+        # 不同 message_id（模拟 1.3.0 双 hook 副本）
+        m2 = {"message_id": "tw-2", "processed_plain_text": text,
+              "message_info": {}}
+        await plugin.on_incoming_message(message=m2)
+        assert m2["processed_plain_text"].count("时间窗验证") == 0
+        await plugin.on_unload()
