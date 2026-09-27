@@ -720,3 +720,61 @@ class TestV104NapcatGetMsg:
         # 有链接/ID 的普通消息不进卡片兜底
         assert not cls._looks_like_bili_card("看这个 BV1xx411c7XZ")
         assert not cls._looks_like_bili_card("今天天气不错")
+
+
+# ── v1.0.6 修复项回归：注入幂等守卫（1.3.0 双 hook） ──────────
+
+class TestV106InjectIdempotency:
+    """MaiBot 1.3.0 对同消息触发两次 hook 且 message_id 去重拦不住，
+    注入块重复两遍（真机 13:00 实测）。注入前做内容级幂等检查。"""
+
+    async def test_second_hook_call_does_not_duplicate(self, plugin):
+        """正文已含相同注入块时，第二次调用不再追加。"""
+        await plugin.on_load()
+        plugin._client = FakeBiliClient(
+            conclusion={"summary": "幂等验证总结", "outline": []})
+        link_text = "看这个 https://b23.tv/AbCdEf9x"
+        message = {
+            "message_id": "idem-1",
+            "processed_plain_text": link_text,
+            "message_info": {},
+        }
+        r1 = await plugin.on_incoming_message(message=message)
+        assert r1["action"] == "continue"
+        first = message["processed_plain_text"]
+        assert first.count("幂等验证总结") == 1
+        # 模拟 1.3.0 双 hook：不同 message_id、正文已含注入块
+        message2 = {
+            "message_id": "idem-2",
+            "processed_plain_text": first,
+            "message_info": {},
+        }
+        r2 = await plugin.on_incoming_message(message=message2)
+        assert r2["action"] == "continue"
+        assert message2["processed_plain_text"].count("幂等验证总结") == 1
+        await plugin.on_unload()
+
+    async def test_different_videos_still_both_inject(self, plugin):
+        """幂等守卫不误伤：同一消息里两个不同视频各自注入。"""
+        await plugin.on_load()
+
+        class MultiClient(FakeBiliClient):
+            async def get_video_info(self, target):
+                info = await super().get_video_info(target)
+                info = dict(info)
+                info["title"] = f"视频{target.video_id}"
+                return info
+
+        plugin._client = MultiClient(
+            conclusion={"summary": "多视频注入", "outline": []})
+        message = {
+            "message_id": "idem-3",
+            "processed_plain_text":
+                "BV1xx411c7XZ 和 BV1yy411c7YY 都看看",
+            "message_info": {},
+        }
+        result = await plugin.on_incoming_message(message=message)
+        assert result["action"] == "continue"
+        text = message["processed_plain_text"]
+        assert text.count("多视频注入") == 2  # 两个视频各一次
+        await plugin.on_unload()

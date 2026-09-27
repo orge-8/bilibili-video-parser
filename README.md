@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.4。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.6。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -107,6 +107,15 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.6 修复：注入幂等守卫（适配 MaiBot 1.3.0）
+
+- **1.3.0 变化**：适配器把小程序卡片的 b23 链接直接写进文本（`链接: https://b23.tv/xxx`），
+  主路径直接命中（get_msg 回查对该卡片类型不再触发）。
+- **新问题（真机 13:00 实测）**：1.3.0 对同一条消息触发两次 `after_process` hook，
+  message_id 去重拦不住（第二次 id 不同/为空），缓存命中后注入块重复两遍。
+- **修复**：注入前做内容级幂等检查——注入块已在消息正文里就跳过追加
+  （主路径与兜底路径均生效）。不同视频仍各自正常注入，不误伤。
 
 ## v1.0.5 修复：api.call 能力声明 + 反查观测
 
