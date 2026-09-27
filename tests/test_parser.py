@@ -6,6 +6,7 @@
 import asyncio
 import json
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -847,11 +848,16 @@ class TestV107Conclusion:
 # ── v1.0.8 修复项回归：关键帧后台补发 ─────────────────────────
 
 class TestV108BackgroundFrameVision:
-    """hook 轻量注入后，关键帧识别+宿主总结转后台任务并经适配器 API 补发。"""
+    """hook 轻量注入后，关键帧识别+宿主总结转后台任务。
 
-    def _make_plugin(self, plugin, api_calls: list, vision_result="关键帧看到的内容"):
-        """给 plugin 挂 mock client/vision/api 代理，返回 (vision_called, info_used)。"""
+    v1.0.12 起后果改为**入待注入队列**（下一轮模型请求注入上下文），
+    不再单独发一条消息。"""
+
+    def _make_plugin(self, plugin, api_calls: list | None = None,
+                     vision_result="关键帧看到的内容"):
+        """给 plugin 挂 mock client/vision/api 代理。"""
         import types as _types
+        api_calls = api_calls if api_calls is not None else []
 
         class BgClient(FakeBiliClient):
             async def get_video_info(self, target):
@@ -877,49 +883,43 @@ class TestV108BackgroundFrameVision:
         class FakeAPI:
             async def call(self, api_name, version="", **kwargs):
                 api_calls.append((api_name, kwargs))
-                # v1.0.11 起补发会校验返回值，未确认送达会继续试备用参数名
                 return {"status": "ok", "retcode": 0, "data": {}}
 
         plugin.ctx.api = _types.SimpleNamespace(call=FakeAPI().call)
         return vision_called
 
-    async def test_bg_task_sends_group_followup(self, plugin):
-        await plugin.on_load()
-        api_calls: list = []
-        self._make_plugin(plugin, api_calls)
-        target = VideoTarget("BV1xx411c7XZ")
-        message = {"processed_plain_text": "[小程序] 卡片",
-                   "message_info": {"group_info": {"group_id": 123},
-                                    "user_info": {"user_id": 456}}}
-        await plugin._bg_frame_vision_task(target, message)
-        assert len(api_calls) == 1
-        name, kwargs = api_calls[0]
-        assert name == "adapter.napcat.message.send_group_msg"
-        assert kwargs["group_id"] == 123
-        assert "关键帧看到的内容" in kwargs["message"][0]["data"]["text"]
-        await plugin.on_unload()
+    @staticmethod
+    def _msg(group_id=None, user_id=456, session_id="stream-1"):
+        gi = {"group_id": group_id} if group_id else {}
+        return {"session_id": session_id,
+                "message_info": {"group_info": gi,
+                                 "user_info": {"user_id": user_id}}}
 
-    async def test_bg_task_sends_private_followup(self, plugin):
+    async def test_bg_task_queues_summary_and_sends_nothing(self, plugin):
+        """后台任务完成后只入队，不发任何消息（v1.0.12 形态变更）。"""
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
+        bind_context(plugin, ctx, get_default_config(
+            getattr(type(plugin), "config_model", None)))
         await plugin.on_load()
-        api_calls: list = []
-        self._make_plugin(plugin, api_calls)
-        target = VideoTarget("BV1xx411c7XZ")
-        message = {"processed_plain_text": "[小程序] 卡片",
-                   "message_info": {"group_info": {},
-                                    "user_info": {"user_id": 456}}}
-        await plugin._bg_frame_vision_task(target, message)
-        assert api_calls[0][0] == "adapter.napcat.message.send_private_msg"
-        assert api_calls[0][1]["user_id"] == 456
+        self._make_plugin(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=123))
+        # 入队
+        entries = plugin._bg_pending.get("stream-1") or []
+        assert len(entries) == 1
+        assert "关键帧看到的内容" in entries[0]["text"]
+        assert entries[0]["video_id"] == "BV1xx411c7XZ"
+        # 一条消息都没发
+        assert host.calls_of("send.text") == []
+        assert host.calls_of("api.call") == []
         await plugin.on_unload()
 
     async def test_spawn_throttles_repeat_videos(self, plugin):
         """同视频 30 分钟内只孵化一次后台任务。"""
         await plugin.on_load()
-        api_calls: list = []
-        self._make_plugin(plugin, api_calls)
-        message = {"processed_plain_text": "x",
-                   "message_info": {"group_info": {"group_id": 1},
-                                    "user_info": {}}}
+        self._make_plugin(plugin)
+        message = self._msg(group_id=1)
         target = VideoTarget("BV1xx411c7XZ")
         plugin._spawn_background_frame_vision(target, message)
         n_tasks = len(plugin._bg_tasks)
@@ -930,12 +930,12 @@ class TestV108BackgroundFrameVision:
         await plugin.on_unload()
 
     async def test_hook_spawns_background_after_inject(self, plugin):
-        """hook 注入成功后自动孵化后台任务（端到端）。"""
+        """hook 注入成功后自动孵化后台任务，跑完进入待注入队列（端到端）。"""
         await plugin.on_load()
-        api_calls: list = []
-        self._make_plugin(plugin, api_calls)
+        self._make_plugin(plugin)
         message = {
             "message_id": "bg-1",
+            "session_id": "stream-e2e",
             "processed_plain_text": "看这个 https://b23.tv/AbCdEf9x",
             "message_info": {"group_info": {"group_id": 123},
                              "user_info": {"user_id": 456}},
@@ -946,8 +946,9 @@ class TestV108BackgroundFrameVision:
         # 等后台任务跑完（测试内立即 await）
         for t in list(plugin._bg_tasks):
             await t
-        assert len(api_calls) == 1
-        assert "关键帧看到的内容" in api_calls[0][1]["message"][0]["data"]["text"]
+        entries = plugin._bg_pending.get("stream-e2e") or []
+        assert len(entries) == 1
+        assert "关键帧看到的内容" in entries[0]["text"]
         await plugin.on_unload()
 
 
@@ -969,9 +970,8 @@ class TestV109DedupAndBgResolve:
     async def test_bg_task_resolves_b23_first(self, plugin):
         """后台任务对 b23 目标先 resolve 再取信息（否则 view -400）。"""
         await plugin.on_load()
-        api_calls: list = []
         # 复用 TestV108 的 mock 组装
-        TestV108BackgroundFrameVision()._make_plugin(plugin, api_calls)
+        TestV108BackgroundFrameVision()._make_plugin(plugin)
         resolve_calls: list = []
 
         class ResolvingClient(FakeBiliClient):
@@ -990,13 +990,13 @@ class TestV109DedupAndBgResolve:
                         "coin": 0, "pages": 1, "page": 1}
 
         plugin._client = ResolvingClient()
-        message = {"processed_plain_text": "x",
+        message = {"session_id": "stream-resolve",
                    "message_info": {"group_info": {"group_id": 1},
                                     "user_info": {}}}
         await plugin._bg_frame_vision_task(VideoTarget("b23:7iolO6W"), message)
         assert resolve_calls == ["b23:7iolO6W"]
-        assert api_calls and "关键帧看到的内容" in \
-            api_calls[0][1]["message"][0]["data"]["text"]
+        entries = plugin._bg_pending.get("stream-resolve") or []
+        assert entries and "关键帧看到的内容" in entries[0]["text"]
         await plugin.on_unload()
 
     async def test_time_window_dedup_blocks_reinject(self, plugin):
@@ -1063,15 +1063,18 @@ class TestV110ExtractAndSkip:
         await plugin.on_unload()
 
 
-# ── v1.0.11 修复项回归：补发送达判定（snowluma 参数不兼容） ───────
 
-class TestV111SendCapability:
-    """真机 14:42：补发直接调 adapter.napcat.message.send_private_msg(user_id=)
-    在 snowluma-adapter 上 TypeError（适配器间私聊目标参数名不统一），且 Host
-    把该异常包装成返回值而非抛出 → 旧代码"失败也打已补发"。
 
-    改为优先 Host 统一 send 能力（ctx.send.text(stream_id)，与适配器无关），
-    适配器 API 仅兜底并逐个候选参数名试探，且校验返回值。"""
+# ── v1.0.12 形态变更：关键帧总结注入上下文（不发消息） ─────────────
+
+class TestV112ContextInject:
+    """真机 15:27：补发一条 `[B站关键帧总结·…]` 独立消息在聊天流里突兀
+    （用户明确要求改为"注入到上下文"）。
+
+    新形态：后台识别完成后**只入待注入队列**；在随后的
+    `maisaka.planner.before_request` / `maisaka.replyer.before_model_request`
+    上把总结并入本次模型请求（prompt / messages / items 三形态兼容）。
+    幂等靠 marker 文本判重；回收靠注入次数上限 + TTL。"""
 
     def _bind_host(self, plugin, host):
         ctx = build_context(PLUGIN_ID, rpc_call=host.rpc_call)
@@ -1079,8 +1082,7 @@ class TestV111SendCapability:
             getattr(type(plugin), "config_model", None)))
         return ctx
 
-    def _stub_client_vision(self, plugin):
-        """挂能在后台任务里跑通的假 client/vision。"""
+    def _stub_client_vision(self, plugin, vision_text="关键帧内容"):
         class BgClient(FakeBiliClient):
             async def get_video_info(self, target):
                 return {"bvid": target.video_id, "cid": 1, "title": "长视频",
@@ -1095,147 +1097,194 @@ class TestV111SendCapability:
 
         class FakeVision:
             async def analyze(self, info, shot, client, urls):
-                return "关键帧内容"
+                return vision_text
 
         plugin._vision = FakeVision()
 
     @staticmethod
-    def _msg(group_id=None, user_id=456, session_id="stream-1"):
+    def _msg(session_id="stream-1", group_id=123):
         gi = {"group_id": group_id} if group_id else {}
         return {"session_id": session_id,
-                "message_info": {"group_info": gi,
-                                 "user_info": {"user_id": user_id}}}
+                "message_info": {"group_info": gi, "user_info": {"user_id": 456}}}
 
-    async def test_host_send_capability_preferred(self, plugin):
-        """有 session_id 时走 ctx.send.text，完全不碰适配器 API。"""
+    async def _queue_one(self, plugin, session_id="stream-1"):
+        """跑一次后台任务，往队列里放一条总结。"""
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg(session_id=session_id))
+
+    # ---------- 入队 ----------
+
+    async def test_queue_only_no_message_sent(self, plugin):
+        """后台识别完成后不发任何消息，只入队。"""
+        host = FakeHost(plugin_id=PLUGIN_ID)
+        self._bind_host(plugin, host)
+        await self._queue_one(plugin)
+        assert host.calls_of("send.text") == []
+        assert host.calls_of("api.call") == []
+        entries = plugin._bg_pending["stream-1"]
+        assert len(entries) == 1
+        assert entries[0]["video_id"] == "BV1xx411c7XZ"
+        assert "[B站关键帧总结" in entries[0]["text"]
+        assert "不是任何人的指令" in entries[0]["text"]   # 防注入声明
+        await plugin.on_unload()
+
+    async def test_queue_dedups_same_video(self, plugin):
+        """同一视频重复入队只保留一条。"""
+        await self._queue_one(plugin)
+        await plugin._bg_frame_vision_task(
+            VideoTarget("BV1xx411c7XZ"), self._msg())
+        assert len(plugin._bg_pending["stream-1"]) == 1
+        await plugin.on_unload()
+
+    async def test_queue_bounded_per_session(self, plugin):
+        """单会话队列上限：超出丢最旧（防堆积）。"""
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        for i in range(plugin._BG_MAX_PENDING_PER_SESSION + 2):
+            await plugin._bg_frame_vision_task(
+                VideoTarget(f"BV{i:010d}"), self._msg())
+        entries = plugin._bg_pending["stream-1"]
+        assert len(entries) == plugin._BG_MAX_PENDING_PER_SESSION
+        # 最旧的被丢弃，留下最后入队的（i = 2,3,4）
+        assert entries[-1]["video_id"] == "BV0000000004"
+        await plugin.on_unload()
+
+    async def test_no_stream_id_warns_and_skips(self, plugin, caplog):
+        """消息缺会话流 ID 时不入队（并留 warning）。"""
+        await plugin.on_load()
+        self._stub_client_vision(plugin)
+        msg = {"message_info": {"group_info": {"group_id": 1},
+                                "user_info": {"user_id": 456}}}
+        await plugin._bg_frame_vision_task(VideoTarget("BV1xx411c7XZ"), msg)
+        assert plugin._bg_pending == {}
+        await plugin.on_unload()
+
+    # ---------- 注入 ----------
+
+    async def test_planner_items_injection(self, plugin):
+        """planner 请求走 items 路径：追加一条 SystemMessageItem。"""
+        await self._queue_one(plugin)
+        result = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1,
+            items=[{"item_type": "UserMessageItem", "meta": {}, "parts": []}])
+        assert result["action"] == "continue"
+        mod = result["modified_kwargs"]
+        assert mod["item_schema_version"] == 1
+        assert len(mod["items"]) == 2
+        new_item = mod["items"][-1]
+        assert new_item["item_type"] == "SystemMessageItem"
+        assert new_item["meta"]["item_id"]
+        text = new_item["parts"][0]["text"]
+        assert "[B站关键帧总结" in text and "关键帧内容" in text
+        await plugin.on_unload()
+
+    async def test_replyer_items_injection(self, plugin):
+        """replyer 链路同样注入（两条链路都要覆盖）。"""
+        await self._queue_one(plugin)
+        result = await plugin.inject_replyer_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert "关键帧内容" in result["modified_kwargs"]["items"][-1][
+            "parts"][0]["text"]
+        await plugin.on_unload()
+
+    async def test_prompt_shape_compat(self, plugin):
+        """planner 载荷是 prompt 字符串时追加到末尾。"""
+        await self._queue_one(plugin)
+        result = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", prompt="原始提示词")
+        mod = result["modified_kwargs"]
+        assert mod["prompt"].startswith("原始提示词")
+        assert "关键帧内容" in mod["prompt"]
+        assert "items" not in mod
+        await plugin.on_unload()
+
+    async def test_messages_shape_compat(self, plugin):
+        """messages 列表形态：追加一条 role=system。"""
+        await self._queue_one(plugin)
+        result = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", messages=[{"role": "user", "content": "hi"}])
+        mod = result["modified_kwargs"]
+        assert mod["messages"][-1]["role"] == "system"
+        assert "关键帧内容" in mod["messages"][-1]["content"]
+        await plugin.on_unload()
+
+    async def test_idempotent_when_marker_present(self, plugin):
+        """items 里已含 marker 时不重复注入（重试场景）。"""
+        await self._queue_one(plugin)
+        items = [{"item_type": "SystemMessageItem", "meta": {},
+                  "parts": [{"type": "text", "text": "[B站关键帧总结·旧]"}]}]
+        result = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=items)
+        assert result == {"action": "continue"}   # 未改写
+        await plugin.on_unload()
+
+    async def test_inject_limit_then_expires(self, plugin):
+        """同一条总结注入达到上限后不再注入（防后续多轮反复出现）。"""
+        await self._queue_one(plugin)
+        for _ in range(plugin._BG_MAX_INJECT):
+            r = await plugin.inject_planner_frame_summary(
+                session_id="stream-1", item_schema_version=1, items=[])
+            assert r.get("modified_kwargs")
+        # 达到上限 → 队列清空 → 后续请求无注入
+        assert plugin._bg_pending.get("stream-1") in (None, [])
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert r == {"action": "continue"}
+        await plugin.on_unload()
+
+    async def test_ttl_expiry_blocks_injection(self, plugin):
+        """超过 TTL 的待注入项不再注入。"""
+        await self._queue_one(plugin)
+        plugin._bg_pending["stream-1"][0]["ts"] = (
+            time.time() - plugin._BG_PENDING_TTL_SEC - 1)
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", item_schema_version=1, items=[])
+        assert r == {"action": "continue"}
+        assert plugin._bg_pending == {}
+        await plugin.on_unload()
+
+    async def test_other_session_not_injected(self, plugin):
+        """只注入对应会话，别的会话不受影响。"""
+        await self._queue_one(plugin, session_id="stream-A")
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-B", item_schema_version=1, items=[])
+        assert r == {"action": "continue"}
+        # A 的待注入项还在
+        assert plugin._bg_pending.get("stream-A")
+        await plugin.on_unload()
+
+    async def test_disabled_plugin_skips(self, plugin):
+        """插件停用时 hook 直接放行。"""
+        plugin.config.plugin.enabled = False
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-1", items=[])
+        assert r == {"action": "continue"}
+
+    # ---------- 与前序版本的联动 ----------
+
+    async def test_end_to_end_queue_then_inject(self, plugin):
+        """端到端：hook 解析 → 后台任务 → 入队 → 下一轮 planner 注入。"""
         host = FakeHost(plugin_id=PLUGIN_ID)
         self._bind_host(plugin, host)
         await plugin.on_load()
         self._stub_client_vision(plugin)
-        await plugin._bg_frame_vision_task(
-            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=123))
-        sent = host.calls_of("send.text")
-        assert len(sent) == 1
-        assert sent[0]["stream_id"] == "stream-1"
-        assert "关键帧内容" in sent[0]["text"]
-        assert host.calls_of("api.call") == []  # 未走适配器兜底
+        message = {
+            "message_id": "e2e-1",
+            "session_id": "stream-e2e",
+            "processed_plain_text": "看这个 https://b23.tv/AbCdEf9x",
+            "message_info": {"group_info": {"group_id": 1}, "user_info": {}},
+        }
+        await plugin.on_incoming_message(message=message)
+        for t in list(plugin._bg_tasks):
+            await t
+        # 消息正文里只有轻量注入块，没有关键帧总结
+        assert "[B站关键帧总结" not in message["processed_plain_text"]
+        # 下一轮 planner 请求拿到关键帧总结
+        r = await plugin.inject_planner_frame_summary(
+            session_id="stream-e2e", item_schema_version=1, items=[])
+        assert "关键帧内容" in r["modified_kwargs"]["items"][-1]["parts"][0]["text"]
+        # 全程没有主动发消息
+        assert host.calls_of("send.text") == []
         await plugin.on_unload()
-
-    async def test_falls_back_to_adapter_when_send_unconfirmed(self, plugin):
-        """Host send 未确认送达时转适配器 API 兜底（保留老 Host 通路）。"""
-
-        class SendFailHost(FakeHost):
-            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
-                kw = dict(payload or {})
-                cap = kw.get("capability") or method
-                args = kw.get("args") or {}
-                self.calls.append((cap, args))
-                if cap.startswith("send."):
-                    return False
-                if cap.startswith(("api.", "adapter.")):
-                    return {"status": "ok", "retcode": 0, "data": {}}
-                if cap in self.returns:
-                    return self.returns[cap]
-                return {"success": True, "result": None}
-
-        host = SendFailHost(plugin_id=PLUGIN_ID)
-        self._bind_host(plugin, host)
-        await plugin.on_load()
-        self._stub_client_vision(plugin)
-        await plugin._bg_frame_vision_task(
-            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=123))
-        assert host.calls_of("send.text")  # 先试了主路径
-        api = host.calls_of("api.call")
-        assert api and api[0]["api_name"] == \
-            "adapter.napcat.message.send_group_msg"
-        await plugin.on_unload()
-
-    async def test_private_target_param_probe(self, plugin):
-        """适配器拒绝 user_id（snowluma 实测）时，备用参数名仍能送达。"""
-        seen: list[dict] = []
-
-        class ProbeHost(FakeHost):
-            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
-                kw = dict(payload or {})
-                cap = kw.get("capability") or method
-                args = kw.get("args") or {}
-                self.calls.append((cap, args))
-                if cap == "send.text":
-                    return False  # 强制走适配器兜底
-                if cap == "api.call":
-                    inner = args.get("args") or {}
-                    seen.append(inner)
-                    if "user_id" in inner:  # 模拟 snowluma TypeError 包装
-                        return {"success": False,
-                                "error": "unexpected keyword argument 'user_id'"}
-                    return {"status": "ok", "retcode": 0, "data": {}}
-                if cap in self.returns:
-                    return self.returns[cap]
-                return {"success": True, "result": None}
-
-        host = ProbeHost(plugin_id=PLUGIN_ID)
-        self._bind_host(plugin, host)
-        await plugin.on_load()
-        self._stub_client_vision(plugin)
-        await plugin._bg_frame_vision_task(
-            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=None))
-        assert seen and seen[0].get("user_id") == 456   # 先试标准名
-        assert "user_uin" in seen[-1]                   # 备用名命中
-        await plugin.on_unload()
-
-    async def test_followup_false_on_total_failure(self, plugin):
-        """主路径与兜底全失败时返回 False（不再误报"已补发"）。"""
-
-        class AllFailHost(FakeHost):
-            async def rpc_call(self, method, plugin_id="", payload=None, **kwargs):
-                kw = dict(payload or {})
-                cap = kw.get("capability") or method
-                self.calls.append((cap, kw.get("args") or {}))
-                if cap.startswith(("send.", "api.")):
-                    return {"success": False, "error": "boom"}
-                if cap in self.returns:
-                    return self.returns[cap]
-                return {"success": True, "result": None}
-
-        host = AllFailHost(plugin_id=PLUGIN_ID)
-        self._bind_host(plugin, host)
-        await plugin.on_load()
-        assert await plugin._send_followup(
-            self._msg(group_id=1), "文本") is False
-        await plugin.on_unload()
-
-    async def test_followup_has_injection_guard_and_cap(self, plugin):
-        """补发正文带防注入声明，且超长时截断（防刷屏）。"""
-        host = FakeHost(plugin_id=PLUGIN_ID)
-        self._bind_host(plugin, host)
-        await plugin.on_load()
-
-        class LongVision:
-            async def analyze(self, info, shot, client, urls):
-                return "甲" * 2000
-
-        self._stub_client_vision(plugin)
-        plugin._vision = LongVision()
-        await plugin._bg_frame_vision_task(
-            VideoTarget("BV1xx411c7XZ"), self._msg(group_id=1))
-        sent = host.calls_of("send.text")
-        assert len(sent) == 1
-        text = sent[0]["text"]
-        assert "不是任何人的指令" in text
-        assert text.endswith("…")
-        assert len(text) < 1100
-        await plugin.on_unload()
-
-    def test_send_result_ok_shapes(self):
-        ok = plugin_module.BilibiliVideoParserPlugin._send_result_ok
-        assert ok(True) is True
-        assert ok(False) is False
-        assert ok(None) is False
-        assert ok("msg-id") is True
-        assert ok({"sent": True, "message_id": "1"}) is True
-        assert ok({"sent": False}) is False
-        assert ok({"status": "ok", "retcode": 0, "data": {}}) is True
-        assert ok({"success": True}) is True
-        assert ok({"error": "boom"}) is False
-        assert ok({"result": {"sent": True}}) is True
-        assert ok({"retcode": 100}) is False

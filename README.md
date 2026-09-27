@@ -1,6 +1,6 @@
 # bilibili-video-parser（B站视频解析）
 
-MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.11。自动识别聊天中的 B 站视频
+MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.12。自动识别聊天中的 B 站视频
 （BV/av 号、bilibili.com 链接、b23.tv 短链、QQ 小程序分享卡片），解析内容并注入消息
 上下文供 bot 理解讨论；另提供 `/bili` 命令与 `parse_bilibili_video` 工具。
 
@@ -22,7 +22,7 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.11。自动识别聊天�
 | 级别 | 内容 | 条件 |
 |---|---|---|
 | L1 | B 站官方 AI 总结 + 章节 | 视频已有官方总结（配 SESSDATA 命中率更高） |
-| L2 | 关键帧 VLM 识别 + 宿主总结（官方雪碧图切帧，无需 ffmpeg）／ CC 字幕节选 ／ 简介文本 | 按可用性依次尝试；关键帧需视频 ≥60s 且已配置视觉任务 |
+| L2 | 关键帧 VLM 识别 + 宿主总结（官方雪碧图切帧，无需 ffmpeg）／ CC 字幕节选 ／ 简介文本 | 按可用性依次尝试；关键帧需视频 ≥60s 且已配置视觉任务（hook 路径下异步识别，完成后注入后续请求上下文） |
 | L3 | 纯基础信息（标题/UP主/时长/播放/弹幕/点赞/投币/分P） | 始终可用 |
 
 每次解析的命中级别会写入插件日志，注入文本头部带来源标记（`[AI总结]`/`[关键帧总结]`/`[字幕节选]`/`[简介]`）。
@@ -62,7 +62,8 @@ MaiBot 插件 `org.mai-mai.bilibili-video-parser` v1.0.11。自动识别聊天�
   图片/字幕/雪碧图下载仅允许 B 站媒体域（hdslb.com 等），并限制单图 ≤10MB。
 - **注入头防提示注入**：注入文本头部带不可信来源标注（远程视频内容非指令）。
 - **hook 预算与门槛解耦**：hook 总预算 8s 时各级降级门槛同步下调（L1=2s / L2b=15s / L2a=3s），
-  否则 L1 在 hook 路径永不可达；hook 路径默认关闭关键帧识别（`enable_frame_vision_in_hook=false`）。
+  否则 L1 在 hook 路径永不可达；hook 路径的关键帧识别转后台（见 v1.0.12，
+  由 `enable_frame_vision_in_hook` 控制，默认开）。
 - **b23 裸短码修复**：hook 中 `b23.tv/xxxx` 与裸 `b23:xxxx` 均可正确构造目标。
 - **异常信息脱敏**：解析失败不回显重定向 URL 等细节进群聊（防半盲 SSRF 探测），详情仅进日志。
 - **Tool 路径补外层 wait_for**：与命令路径一致的双层超时。
@@ -99,7 +100,7 @@ pip install httpx pillow
 | `credential.sessdata` | "" | B 站 SESSDATA（可选） |
 | `trigger.hook_total_timeout_sec` | 8 | 自动检测链总预算（v1.0.1 由 25 下调，避免阻塞消息主流程） |
 | `trigger.command_total_timeout_sec` | 150 | /bili 命令链总预算 |
-| `trigger.enable_frame_vision_in_hook` | false | hook 路径是否启用 L2b 关键帧识别（默认关闭，命令/Tool 路径不受限） |
+| `trigger.enable_frame_vision_in_hook` | true | hook 路径是否后台识别关键帧并把总结**注入后续上下文**（不发消息；命令/Tool 路径不受限） |
 
 ## 权限/能力
 
@@ -107,6 +108,30 @@ pip install httpx pillow
 - 不调用适配器 HTTP API，不需要 NapCat 开 HTTP 服务器；get_msg 走插件 API 隧道
   （Host 转发到 Napcat-Adapter 插件暴露的 `adapter.napcat.message.get_msg`）
 - Napcat-Adapter 需为官方 Mai-with-u 版 v1.2.0+（该版本起暴露插件 API）
+
+## v1.0.12 形态变更：关键帧总结注入上下文（不再发消息）
+
+- **真机 15:27 复盘**：v1.0.11 的 `ctx.send.text` 主路径**真机验证通过**
+  （`已通过 Platform IO 将消息发往平台 'qq'`），补发链路已彻底修好。
+  但产品的**形态**不合适——在聊天流里多发一条 `[B站关键帧总结·…]` 显得突兀。
+- **新形态（用户选定）**：后台识别完成后**只入待注入队列**，在随后的
+  `maisaka.planner.before_request` / `maisaka.replyer.before_model_request`
+  两个 hook 上把总结并入本次模型请求 —— bot 下一轮思考/成文时就能看到视频
+  画面内容，聊天里**不再多出任何消息**。
+- **注入实现**：兼容三种载荷形态（同 cv_lyric_context 双链路注入）——
+  `prompt`（str，追加末尾）／ `messages`（list，追加 role=system）／
+  `items`（Context Item schema v1，追加 `SystemMessageItem`，回传
+  `item_schema_version`）。两链路都挂，缺一条 planner 决策就看不到画面内容。
+- **幂等与回收**：注入文本带 `[B站关键帧总结` 标记，items/messages 里已含
+  同一标记则跳过（同一次请求的 attempt/retry 不会叠加）；同一条总结最多注入
+  **2 次**（`_BG_MAX_INJECT`）后立即回收，避免在后续多轮对话里反复出现；
+  待注入项 TTL **15 分钟**（`_BG_PENDING_TTL_SEC`）；单会话队列上限 **3 条**
+  （超出丢最旧）；`on_unload` 清空。
+- **实测时序（真机 15:27 时间线）**：L2 字幕 15:27:51 注入 → 后台总结
+  15:28:03 完成 → planner 15:28:09 开始思考。**赶得上 bot 的第一次回复**，
+  即关键帧内容与字幕一样参与当轮决策。
+- **移除**：v1.0.8 的补发消息路径（`_send_followup` / `_send_result_ok` /
+  适配器参数名试探链）整段删除——不再需要主动发消息。
 
 ## v1.0.11 修复：补发送达判定（适配器参数名不兼容 + 误报成功）
 
@@ -159,7 +184,9 @@ pip install httpx pillow
   无首尾空格/引号）、是否过期（重新从浏览器取）。真机运行
   `python tests/probe_conclusion.py <BV号>` 可直接看 nav 登录态验证。
 
-## v1.0.8 功能：关键帧识别后台补发（不阻塞消息流）
+## v1.0.8 功能：关键帧识别后台跑（不阻塞消息流）
+
+> 当时的落地形态是"后台补发一条消息"；v1.0.12 起已改为"注入后续上下文"，见上。
 
 - **背景**：关键帧 VLM 在宿主上单次 20~56s，hook 的 8s 预算塞不下，自动检测
   一直到不了 L2b。阻塞式加预算会让 bot 回复延迟近一分钟（1.3.0 事件循环
