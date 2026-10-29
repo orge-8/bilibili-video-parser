@@ -37,8 +37,13 @@ _HEADERS = {
     "Referer": "https://www.bilibili.com/",
 }
 
-# 媒体资源域白名单（字幕 JSON / 雪碧图只允许 B 站系 CDN）
-_MEDIA_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com", ".bimg.aqzscn.cn")
+# 媒体资源域白名单（字幕 JSON / 雪碧图 / dash 视频流只允许 B 站系 CDN）
+# v1.1.0：追加 `.bilivideo.com` —— playurl 返回的 dash 流全部落在
+# upos-sz-mirrorcos.bilivideo.com 等域上，不加这一项会导致取流被自己的白名单拦死。
+# 安全边界不变：这些域只用于**无 cookie** 的媒体下载 / ffmpeg 取流，
+# 凭据仍按 _CREDENTIAL_COOKIE_DOMAIN 限定在 bilibili.com 系。
+_MEDIA_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com", ".bimg.aqzscn.cn",
+                        ".bilivideo.com")
 # b23 短链解析允许的重定向目标域（安全官 F-001：防止重定向到任意/内网地址）
 _SHORTLINK_HOSTS = {"b23.tv", "www.bilibili.com", "m.bilibili.com", "bilibili.com"}
 _SHORTLINK_MAX_HOPS = 5
@@ -186,7 +191,7 @@ def _wbi_sign(params: dict[str, Any], mixin_key: str) -> dict[str, Any]:
 # ── 客户端 ────────────────────────────────────────────────────
 
 def _is_media_host(url: str) -> bool:
-    """URL host 是否在 B 站媒体域白名单内（字幕/雪碧图下载防护）。"""
+    """URL host 是否在 B 站媒体域白名单内（字幕/雪碧图/dash 流下载防护）。"""
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
@@ -194,6 +199,62 @@ def _is_media_host(url: str) -> bool:
     if not host:
         return False
     return any(host == s.lstrip(".") or host.endswith(s) for s in _MEDIA_HOST_SUFFIXES)
+
+
+# ── dash 流选择（纯函数，可脱单测） ─────────────────────────────
+
+# 编解码器偏好：ffmpeg 对 avc1 兼容性最好，av01/hvc1 在部分发行版缺解码器
+_DASH_CODEC_PREFERENCE = ("avc1", "hev1", "hvc1", "av01")
+
+
+def _dash_codec_rank(codecs: str) -> int:
+    codecs = str(codecs or "").lower()
+    for i, pref in enumerate(_DASH_CODEC_PREFERENCE):
+        if codecs.startswith(pref):
+            return i
+    return len(_DASH_CODEC_PREFERENCE)
+
+
+def _pick_dash_stream(dash: dict, preferred_qn: int = 80) -> tuple[dict | None, bool, str]:
+    """从 dash.video 里挑一条流。
+
+    规则：**先按 qn 从高到低**，同 qn 内再按 codec 偏好 + 码率取最高。
+
+    ⚠️ 这条规则的顺序不能反。反过来（先按 codec 全局过滤再挑 qn）会在
+    "1080P 只有 hevc、720P 有 avc1" 的视频上白降一级清晰度。
+
+    @returns (选中的流, degraded, 降级原因)。degraded=True 表示实际 qn
+             低于请求值 —— 通常意味着**没配 SESSDATA，匿名拿不到高清流**。
+    """
+    videos = [v for v in ((dash or {}).get("video") or []) if isinstance(v, dict)]
+    if not videos:
+        return None, True, "dash 里没有视频流"
+
+    def rank(v):
+        return (-int(v.get("id") or 0),
+                _dash_codec_rank(v.get("codecs") or ""),
+                -int(v.get("bandwidth") or 0))
+
+    ordered = sorted(videos, key=rank)
+    chosen = ordered[0]
+    best_qn = int(chosen.get("id") or 0)
+    try:
+        wanted = int(preferred_qn or 0)
+    except (TypeError, ValueError):
+        wanted = 0
+    if wanted <= 0 or best_qn >= wanted:
+        return chosen, False, ""
+    accept = dash.get("accept_quality") if isinstance(dash, dict) else None
+    hint = ""
+    if accept:
+        try:
+            hint = f"；接口声称含 qn={max(int(x) for x in accept)}"
+        except (TypeError, ValueError):
+            hint = ""
+    return chosen, True, (
+        f"请求 qn={wanted}，实际最高 qn={best_qn}"
+        f"（{chosen.get('width')}x{chosen.get('height')}{hint}）"
+        "—— 匿名通常只到 480P，配置 SESSDATA 可解锁 1080P")
 
 
 def _page_from_url(url: str) -> int:
@@ -218,6 +279,8 @@ class BiliVideoClient:
         self._media_client: httpx.AsyncClient | None = None  # 无 cookie，专用于媒体下载
         self._mixin_key = ""
         self._mixin_key_ts = 0.0
+        # v1.1.0：playurl 最近一次失败原因（供 L3 日志区分"没配 SESSDATA"与"接口/内容受限"）
+        self.last_playurl_error: str = ""
 
     # -- 生命周期 --
 
@@ -587,7 +650,22 @@ class BiliVideoClient:
         return text or None
 
     async def get_videoshot(self, info: dict[str, Any]) -> dict[str, Any] | None:
-        """L2b 雪碧图元数据。返回 {image_urls, img_x_len, img_y_len, img_x_size, img_y_size, image}。"""
+        """L2b 雪碧图元数据。
+
+        返回 {image_urls, img_x_len, img_y_len, img_x_size, img_y_size, index, n_sheets}。
+
+        v1.1.0：**必须解析 `index`**。实测三个样本（2026-10-28）：
+
+        | BV | 时长 | 图数 | 声明槽位 | 实际有画面 | index 长度 |
+        |---|---|---|---|---|---|
+        | BV1fq4y1u7nC | 91s | 1 | 100 | 18 | 18 |
+        | BV1kZHK6VEgZ | 129s | 1 | 100 | 25 | 26 |
+        | BV1kMxM6FECM | 3435s | 7 | 700 | 687 | 688 |
+
+        B 站恒按 10×10 声明网格，但按 **5 秒/帧** 实际填充，多余槽位是纯黑。
+        `index` 是秒级时间戳列表（首位有重复 0），长度 ≈ 实际填充格数。
+        不吃这个字段，抽帧就会落在补黑空槽上（旧实现 91s 视频 4 帧里 3 帧纯黑）。
+        """
         if not info.get("cid") or not info.get("bvid"):
             return None
         params = {
@@ -605,12 +683,100 @@ class BiliVideoClient:
         urls = d.get("image") or []
         if not urls:
             return None
+        index: list[int] = []
+        for raw in (d.get("index") or []):
+            try:
+                index.append(int(raw))
+            except (TypeError, ValueError):
+                continue
         return {
             "image_urls": urls,
             "img_x_len": int(d.get("img_x_len") or 10),
             "img_y_len": int(d.get("img_y_len") or 10),
             "img_x_size": int(d.get("img_x_size") or 160),
             "img_y_size": int(d.get("img_y_size") or 90),
+            # 真实帧时间轴 + 张数：frame_vision 用它们算真实帧数与每帧时间码
+            "index": index,
+            "n_sheets": len(urls),
+            "duration": int(info.get("duration") or 0),
+        }
+
+    async def get_playurl(self, info: dict[str, Any],
+                          preferred_qn: int = 80) -> dict[str, Any] | None:
+        """取 dash 视频流地址（L3 细节回看的取流入口）。
+
+        **实测事实（2026-10-28）**：
+        - `x/player/playurl` **无需 WBI 签名、无需 cookie**，匿名即可 `code 0`；
+        - 但匿名时 `dash.video` 最高只有 **id=32 → 852×480 @0.49Mbps**，
+          而 `accept_quality` 却声称含 1080P+ —— 这个不一致必须外显，
+          否则"被降级"在下游完全没有信号（`_pick_dash_stream` 负责报出来）；
+        - 流地址带 `deadline` 参数，**实测有效期约 1.7 小时**，所以不能缓存地址；
+        - CDN 支持 HTTP Range（实测 `206 Partial Content`），远程 seek 可行。
+
+        返回 {url, quality, width, height, bandwidth, deadline, degraded,
+              reason, accept_quality} 或 None。
+        """
+        if not info.get("cid") or not info.get("bvid"):
+            return None
+        try:
+            qn = max(16, min(int(preferred_qn or 80), 127))
+        except (TypeError, ValueError):
+            qn = 80
+        params = {
+            "bvid": info["bvid"],
+            "cid": info["cid"],
+            "qn": qn,
+            "fnval": 4048,   # dash + 全部特性位
+            "fourk": 1,
+        }
+        try:
+            data = await self._get_json(f"{API_BASE}/x/player/playurl", params)
+        except Exception as e:
+            self.last_playurl_error = redact_secrets(e)
+            return None
+        if data.get("code") != 0:
+            self.last_playurl_error = f"code={data.get('code')} {data.get('message')}"
+            return None
+        d = data.get("data") or {}
+        dash = d.get("dash") or {}
+        if not dash.get("video"):
+            self.last_playurl_error = "dash 无视频流（可能是番剧/付费内容）"
+            return None
+        stream, degraded, reason = _pick_dash_stream(
+            {**dash, "accept_quality": d.get("accept_quality") or []}, qn)
+        if not stream:
+            self.last_playurl_error = reason or "无可选流"
+            return None
+        url = str(stream.get("baseUrl") or stream.get("base_url") or "")
+        if not url:
+            self.last_playurl_error = "流地址为空"
+            return None
+        if url.startswith("//"):
+            url = "https:" + url
+        if not _is_media_host(url):
+            # 防御：playurl 理论上只返回 B 站 CDN，但流地址来自外部响应，
+            # 交给 ffmpeg 之前必须过一遍白名单
+            self.last_playurl_error = f"流地址不在媒体白名单: {urlparse(url).hostname}"
+            return None
+        deadline = 0
+        try:
+            dl = parse_qs(urlparse(url).query).get("deadline")
+            if dl:
+                deadline = int(float(dl[0]))
+        except (TypeError, ValueError, IndexError):
+            deadline = 0
+        self.last_playurl_error = ""
+        return {
+            "url": url,
+            "quality": int(stream.get("id") or 0),
+            "width": int(stream.get("width") or 0),
+            "height": int(stream.get("height") or 0),
+            "bandwidth": int(stream.get("bandwidth") or 0),
+            "codecs": str(stream.get("codecs") or ""),
+            "deadline": deadline,
+            "degraded": degraded,
+            "reason": reason,
+            "accept_quality": d.get("accept_quality") or [],
         }
 
     async def download_image(self, url: str) -> bytes | None:

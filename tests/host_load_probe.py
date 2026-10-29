@@ -27,10 +27,6 @@ from pathlib import Path
 PLUGIN_ID = "org.mai-mai.bilibili-video-parser"
 EXPECTED = {"COMMAND": 1, "TOOL": 1, "HOOK_HANDLER": 3}
 
-DEFAULT_HOST_ROOT = (
-    r"C:\path\to\AppData\Roaming\MaiBotOneKeyDesktop\e6a2be8e69ae\modules\MaiBot"
-)
-
 
 def iter_host_candidates() -> list[Path]:
     """按优先级列出可能的 MaiBot 根目录。"""
@@ -44,7 +40,6 @@ def iter_host_candidates() -> list[Path]:
         known.host_root,
         os.environ.get("MAIBOT_HOST_ROOT", ""),
         known.host_root_pos,
-        DEFAULT_HOST_ROOT,
     ):
         if raw:
             candidates.append(Path(raw))
