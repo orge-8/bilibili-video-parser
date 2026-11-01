@@ -766,8 +766,24 @@ class BiliVideoClient:
         except (TypeError, ValueError, IndexError):
             deadline = 0
         self.last_playurl_error = ""
+        # v1.1.1：备流地址。实测同一条视频两次 playurl 会分到不同 CDN 节点，
+        # 取一帧的耗时可差 **10 倍**（13.89s vs 1.29s）。主用流整体失败时
+        # 拿备流重试一次，比让用户自己再发一次命令好。
+        backup_urls: list[str] = []
+        for raw in (stream.get("backupUrl") or stream.get("backup_url") or []):
+            bu = str(raw or "")
+            if not bu:
+                continue
+            if bu.startswith("//"):
+                bu = "https:" + bu
+            if _is_media_host(bu):
+                backup_urls.append(bu)
+            # 只留 1 条：每次重试都是 5~11 秒，多留几条会把最坏耗时叠到分钟级
+            if len(backup_urls) >= 1:
+                break
         return {
             "url": url,
+            "backup_urls": backup_urls,
             "quality": int(stream.get("id") or 0),
             "width": int(stream.get("width") or 0),
             "height": int(stream.get("height") or 0),

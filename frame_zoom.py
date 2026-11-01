@@ -43,11 +43,19 @@ BILI_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 BILI_REFERER = "https://www.bilibili.com"
 
 # 单个 ffmpeg 进程超时（冷启动 + 远程 seek + 解码一帧）
-FRAME_TIMEOUT_SEC = 15.0
+# ⚠️ 实测（2026-10-29，ffmpeg 8.1.2，480P 流）：**单次取帧 9~14 秒**，
+# 瓶颈不是解码而是「每次进程都要重新做 TLS 握手 + 连 CDN」。
+# 原值 15s 只剩 1 秒余量，网稍慢就必然超时 → 抬到 30s。
+FRAME_TIMEOUT_SEC = 30.0
+# 整次回看的总预算：并发扇出后再兜一层，防止慢网下无限拖
+ZOOM_TOTAL_BUDGET_SEC = 75.0
 # 单帧输出字节上限
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 # 段内候选帧数（比锐度取最锐）
 DEFAULT_CANDIDATES = 3
+# 并发上限：取帧是**网络受限**而非 CPU 受限（每进程只解 1 帧），
+# 实测并发 5 比串行快 2~3 倍。
+DEFAULT_CONCURRENCY = 5
 # 段内候选点的边距比例（躲开转场起止）
 CANDIDATE_MARGIN = 0.25
 
@@ -210,7 +218,12 @@ async def probe_ffmpeg(ffmpeg_path: str = "") -> tuple[bool, str]:
 
 
 async def _run_ffmpeg(args: list[str], timeout: float) -> bytes | None:
-    """跑一次 ffmpeg，取 stdout 的单帧字节。任何失败返回 None（不抛）。"""
+    """跑一次 ffmpeg，取 stdout 的单帧字节。任何失败返回 None（不抛）。
+
+    `finally` 里**必须 kill**：外层 `asyncio.wait_for` 超时会以
+    `CancelledError`（BaseException，不是 Exception）打断这里，
+    不兜住就会留下僵尸子进程，继续占并发信号量与 CPU。
+    """
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -227,14 +240,20 @@ async def _run_ffmpeg(args: list[str], timeout: float) -> bytes | None:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         logger.warning(f"ffmpeg 取帧超时（>{timeout:.0f}s）@ {args[args.index('-ss') + 1]}s")
-        try:
-            proc.kill()
-        except Exception:  # pragma: no cover
-            pass
         return None
     except Exception as e:  # pragma: no cover
         logger.warning(f"ffmpeg 运行异常: {e}")
         return None
+    finally:
+        # 超时 / 被外层取消 / 正常结束都走这里。已结束的进程 returncode 非 None，
+        # 重复 kill 无副作用；仍存活的必须杀掉，否则僵尸进程会一直占并发额度。
+        # 注意：这里**不能 await**（finally 处于取消传播路径上，await 会吃掉
+        # CancelledError 或再次被打断）；kill 本身是同步调用，够用。
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:  # pragma: no cover
+                pass
     if proc.returncode != 0:
         tail = (err or b"").decode("utf-8", "replace").strip().splitlines()[-2:]
         logger.warning(f"ffmpeg 退出码 {proc.returncode}: {' | '.join(tail)}")
@@ -261,12 +280,14 @@ class FrameZoom:
     """细节回看执行器。构造时注入宿主能力，本类不碰 `ctx`。"""
 
     def __init__(self, *, ffmpeg_path: str = "", logger_fn=None,
-                 max_edge: int = 1280, concurrency: int = 3,
-                 candidates: int = DEFAULT_CANDIDATES):
+                 max_edge: int = 1280, concurrency: int = DEFAULT_CONCURRENCY,
+                 candidates: int = DEFAULT_CANDIDATES,
+                 total_budget: float = ZOOM_TOTAL_BUDGET_SEC):
         self._ffmpeg_path = str(ffmpeg_path or "")
         self._max_edge = int(max_edge or 1280)
         self._candidates = max(1, min(int(candidates or DEFAULT_CANDIDATES), 5))
-        self._sem = asyncio.Semaphore(max(1, int(concurrency or 3)))
+        self._sem = asyncio.Semaphore(max(1, int(concurrency or DEFAULT_CONCURRENCY)))
+        self._total_budget = max(15.0, float(total_budget or ZOOM_TOTAL_BUDGET_SEC))
         self._probe: tuple[bool, str] | None = None
         if logger_fn is not None:  # pragma: no cover
             set_zoom_logger(logger_fn)
@@ -305,27 +326,47 @@ class FrameZoom:
             plan.append((seg_start + (seg_end - seg_start) / 2,
                          candidate_times(seg_start, seg_end, self._candidates)))
 
-        async def _one(center: float, cands: list[float]):
-            best = None
-            best_score = -1.0
-            for t in cands:
-                async with self._sem:
-                    try:
-                        args = build_ffmpeg_args(self._ffmpeg_path, stream_url,
-                                                 t, self._max_edge)
-                    except ValueError as e:
-                        logger.warning(f"取帧参数非法: {e}")
-                        return None
-                    data = await _run_ffmpeg(args, FRAME_TIMEOUT_SEC)
-                if not data:
-                    continue
-                img = _decode(data)
-                score = laplacian_variance(img) if img is not None else 0.0
-                if score > best_score:
-                    best_score, best = score, (t, data)
-            return best
+        async def _grab(t: float):
+            """取一个时刻的单帧 + 算锐度。"""
+            async with self._sem:
+                try:
+                    args = build_ffmpeg_args(self._ffmpeg_path, stream_url,
+                                             t, self._max_edge)
+                except ValueError as e:
+                    logger.warning(f"取帧参数非法: {e}")
+                    return None
+                data = await _run_ffmpeg(args, FRAME_TIMEOUT_SEC)
+            if not data:
+                return None
+            img = _decode(data)
+            score = laplacian_variance(img) if img is not None else 0.0
+            return (t, data, score)
 
-        picked = await asyncio.gather(*(_one(c, cs) for c, cs in plan))
+        async def _one(cands: list[float]):
+            """一格内的多个候选**并发**取，再比锐度取最锐。
+
+            ⚠️ 必须并发：实测单次 ffmpeg 取帧 9~14 秒，瓶颈是每次进程
+            重新做 TLS 握手 + 连 CDN，不是解码。串行 3 个候选要 30s+，
+            并发后墙钟约等于 1 次（受 `_sem` 上限约束）。
+            """
+            got = [r for r in await asyncio.gather(*(_grab(t) for t in cands)) if r]
+            if not got:
+                return None
+            t, data, _ = max(got, key=lambda x: x[2])
+            return (t, data)
+
+        try:
+            picked = await asyncio.wait_for(
+                asyncio.gather(*(_one(cs) for _, cs in plan)),
+                timeout=self._total_budget,
+            )
+        except asyncio.TimeoutError:
+            # 超预算必须整体放弃（子进程已在 _run_ffmpeg 的 finally 里被 kill）
+            result.reason = f"整体取帧超时（>{self._total_budget:.0f}s）"
+            logger.warning(
+                f"细节回看整体超时：预算 {self._total_budget:.0f}s，"
+                f"计划 {cells} 格 × {self._candidates} 候选")
+            return result
         result.frames = [p for p in picked if p]
         if not result.frames:
             result.reason = result.reason or "所有候选帧都没取到（流地址可能已过期）"
