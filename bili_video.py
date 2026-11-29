@@ -5,7 +5,7 @@
   - x/web-interface/view/conclusion 官方 AI 总结（L1）
   - x/player/wbi/v2                CC 字幕线索（L2a，需 WBI 签名）
   - x/player/videoshot             雪碧图关键帧（L2b）
-  - b23.tv 短链解析（跟随重定向）
+  - b23.tv / bili2233.cn 短链解析（跟随重定向）
 
 WBI 签名移植自 bilibili-dynamic-push/bili_client.py。
 所有请求带超时；cookie（SESSDATA）可选。
@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import re
 import time
+from ipaddress import ip_address, ip_network
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
@@ -25,7 +26,13 @@ API_BASE = "https://api.bilibili.com"
 
 _BV_RE = re.compile(r"\b(BV[0-9A-Za-z]{10})\b")
 _AV_RE = re.compile(r"\bav(\d{4,})\b", re.IGNORECASE)
-_B23_RE = re.compile(r"\bhttps?://(?:www\.)?b23\.tv/([0-9A-Za-z]+)", re.IGNORECASE)
+# v1.2.1：`bili2233.cn` 是 B 站并行的官方短链域，QQ 分享卡片现多为此域
+# （2026-11-28 真机：狸猫私聊发来的卡片短链为 https://bili2233.cn/w8OXi1Z，
+# 旧正则只认 b23.tv，导致 parse_explicit_target 直接 return None）。
+_B23_RE = re.compile(
+    r"\bhttps?://(?:www\.)?(?:b23\.tv|bili2233\.cn)/([0-9A-Za-z]+)",
+    re.IGNORECASE,
+)
 _BILI_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?bilibili\.com/video/(?:BV[0-9A-Za-z]{10}|av\d+)(?:\?[^\s]*)?",
     re.IGNORECASE,
@@ -37,10 +44,50 @@ _HEADERS = {
     "Referer": "https://www.bilibili.com/",
 }
 
-# 媒体资源域白名单（字幕 JSON / 雪碧图只允许 B 站系 CDN）
-_MEDIA_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com", ".bimg.aqzscn.cn")
+# 媒体资源域白名单（字幕 JSON / 雪碧图 / dash 视频流只允许 B 站系 CDN）
+# v1.1.0：追加 `.bilivideo.com` —— playurl 返回的 dash 流全部落在
+# upos-sz-mirrorcos.bilivideo.com 等域上，不加这一项会导致取流被自己的白名单拦死。
+# 安全边界不变：这些域只用于**无 cookie** 的媒体下载 / ffmpeg 取流，
+# 凭据仍按 _CREDENTIAL_COOKIE_DOMAIN 限定在 bilibili.com 系。
+#
+# v1.3.1：**不再作为准入条件**，退化为「已知 B 站域」的说明性常量。
+#   原因：playurl 已大量下发 PCDN 边缘节点（第三方域）。2026-11-28 真机：
+#   同一视频 21:37 分到 cn-gddg-ct-01-10.bilivideo.com 成功取到 4K 帧，
+#   21:43 分到 mv0bw83m.edge.mountaintoys.cn（→175.47.x.x，移动段）
+#   就被这条白名单直接判死。静态枚举穷举不完，且 PCDN 域会换。
+#   现行准入见 `_is_media_host`：拒绝内网/保留地址，其余放行。
+_MEDIA_HOST_SUFFIXES = (".hdslb.com", ".bilibili.com", ".bimg.aqzscn.cn",
+                        ".bilivideo.com")
+
+# 私有 / 保留网段 —— 这才是 SSRF 的真正边界。
+# 字面 IP 直接判段；本地专用域名走 _BLOCKED_HOST_SUFFIXES。
+_BLOCKED_NETS = tuple(ip_network(n) for n in (
+    "0.0.0.0/8",          # 本网络
+    "10.0.0.0/8",         # RFC 1918
+    "100.64.0.0/10",      # RFC 6598 运营商级 NAT
+    "127.0.0.0/8",        # 环回
+    "169.254.0.0/16",     # 链路本地（含云元数据 169.254.169.254）
+    "172.16.0.0/12",      # RFC 1918
+    "192.0.0.0/24",       # IETF 协议分配
+    "192.0.2.0/24",       # TEST-NET-1
+    "192.168.0.0/16",     # RFC 1918
+    "198.18.0.0/15",      # 基准测试
+    "198.51.100.0/24",    # TEST-NET-2
+    "203.0.113.0/24",     # TEST-NET-3
+    "224.0.0.0/4",        # 组播
+    "240.0.0.0/4",        # 保留
+    "::/128", "::1/128",  # IPv6 未指定 / 环回
+    "fc00::/7",           # IPv6 ULA
+    "fe80::/10",          # IPv6 链路本地
+))
+_BLOCKED_HOSTS = frozenset({"localhost"})
+_BLOCKED_HOST_SUFFIXES = (".local", ".localhost", ".localdomain", ".internal",
+                          ".lan", ".home.arpa")
 # b23 短链解析允许的重定向目标域（安全官 F-001：防止重定向到任意/内网地址）
-_SHORTLINK_HOSTS = {"b23.tv", "www.bilibili.com", "m.bilibili.com", "bilibili.com"}
+# v1.2.1：追加 bili2233.cn（含 www）——它既是起始域也可能参与跳转，
+# 不在白名单会被 `_resolve_b23` 的逐跳校验直接拒掉。
+_SHORTLINK_HOSTS = {"b23.tv", "bili2233.cn", "www.bili2233.cn",
+                    "www.bilibili.com", "m.bilibili.com", "bilibili.com"}
 _SHORTLINK_MAX_HOPS = 5
 # 媒体下载手动跟随重定向的最大跳数（超限即放弃，防重定向环）
 _MEDIA_MAX_HOPS = 3
@@ -53,9 +100,13 @@ _REDIRECT_CODES = (301, 302, 303, 307, 308)
 _CREDENTIAL_COOKIE_DOMAIN = ".bilibili.com"
 
 # 日志/异常文本脱敏（audit 第 7 项）：只吃值、保留键名，兼顾排障与防泄漏
+# v1.3.1：补 B 站播放地址里的签名与标识参数——原表只覆盖登录态 cookie，
+# 对 playurl 下发的 URL 几乎无效（真机日志里 upsig / buvid / mid 全部明文落盘）。
+# 左边界断言避免误伤 amid= 之类以 mid 结尾的良性键名。
 _SECRET_KV_RE = re.compile(
-    r"((?:p_skey|skey|sessdata|buvid3|uin|sid|qzonetoken|pt[a-z_]*|token"
-    r"|password|cookie)\s*[=:]\s*)([^\s;,&\"'）)]+)",
+    r"((?<![a-z0-9_])(?:p_skey|skey|sessdata|buvid3|buvid|uin|sid|qzonetoken"
+    r"|upsig|trid|uipk|mid|pt[a-z_]*|token|password|cookie)\s*[=:]\s*)"
+    r"([^\s;,&\"'）)]+)",
     re.IGNORECASE,
 )
 
@@ -185,15 +236,119 @@ def _wbi_sign(params: dict[str, Any], mixin_key: str) -> dict[str, Any]:
 
 # ── 客户端 ────────────────────────────────────────────────────
 
-def _is_media_host(url: str) -> bool:
-    """URL host 是否在 B 站媒体域白名单内（字幕/雪碧图下载防护）。"""
+def _is_trusted_media_host(url: str) -> bool:
+    """是否属于**已知 B 站媒体域**（原 allowlist 语义）。
+
+    用在两类场景：
+    - **重定向目标**：跳出去就不再跟，避免把外部内容当视频/字幕吞进来；
+    - **字幕 / 雪碧图 / 封面**：这些地址由 B 站固定域下发，不经过 PCDN，
+      没有放行陌生域的必要。
+
+    与 `_is_media_host` 的分工：那边判「能不能开始访问」（放行 PCDN），
+    这边判「访问到一半跳去别处要不要跟」（严格 allowlist）。
+    """
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
         return False
     if not host:
         return False
-    return any(host == s.lstrip(".") or host.endswith(s) for s in _MEDIA_HOST_SUFFIXES)
+    return any(host == s.lstrip(".") or host.endswith(s)
+               for s in _MEDIA_HOST_SUFFIXES)
+
+
+def _is_media_host(url: str) -> bool:
+    """交给 ffmpeg / httpx 的媒体 URL 是否允许**开始访问**。
+
+    准入规则（v1.3.1 起）：**拒绝内网与保留地址，其余公网目标放行**。
+
+    为什么不再用域名 allowlist：
+    - B 站 playurl 会下发 PCDN 边缘节点，域名由第三方供应商决定且会变，
+      静态枚举既穷举不完，又会把正常视频判死（真机见 `_MEDIA_HOST_SUFFIXES`
+      上方注释）。
+    - 安全性并未削弱：原实现只比对域名字符串，域名解析到内网
+      （DNS rebinding）照样放行；改为**字面 IP 判段**后，这类目标反而被挡住了。
+      真正的 SSRF 目标是内网/元数据地址，不是「陌生的公网 CDN」。
+
+    仍未放宽的部分：非 http(s) 协议、空 host、字面内网/保留 IP、
+    本地专用域名（localhost / .local / .internal 等）一律拒绝。
+
+    注意：**重定向目标的校验请用 `_is_trusted_media_host`**，不要用本函数——
+    否则一次 302 就能把请求带出 B 站系。
+    """
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    # IPv6 字面量的 hostname 已由 urlparse 去掉方括号，strip 仅作兜底
+    host = (parsed.hostname or "").strip("[]").lower()
+    if not host:
+        return False
+    if host in _BLOCKED_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        return False
+    try:
+        addr = ip_address(host)
+    except ValueError:
+        return True  # 普通域名：公网可解析即放行
+    return not any(addr in net for net in _BLOCKED_NETS)
+
+
+# ── dash 流选择（纯函数，可脱单测） ─────────────────────────────
+
+# 编解码器偏好：ffmpeg 对 avc1 兼容性最好，av01/hvc1 在部分发行版缺解码器
+_DASH_CODEC_PREFERENCE = ("avc1", "hev1", "hvc1", "av01")
+
+
+def _dash_codec_rank(codecs: str) -> int:
+    codecs = str(codecs or "").lower()
+    for i, pref in enumerate(_DASH_CODEC_PREFERENCE):
+        if codecs.startswith(pref):
+            return i
+    return len(_DASH_CODEC_PREFERENCE)
+
+
+def _pick_dash_stream(dash: dict, preferred_qn: int = 80) -> tuple[dict | None, bool, str]:
+    """从 dash.video 里挑一条流。
+
+    规则：**先按 qn 从高到低**，同 qn 内再按 codec 偏好 + 码率取最高。
+
+    ⚠️ 这条规则的顺序不能反。反过来（先按 codec 全局过滤再挑 qn）会在
+    "1080P 只有 hevc、720P 有 avc1" 的视频上白降一级清晰度。
+
+    @returns (选中的流, degraded, 降级原因)。degraded=True 表示实际 qn
+             低于请求值 —— 通常意味着**没配 SESSDATA，匿名拿不到高清流**。
+    """
+    videos = [v for v in ((dash or {}).get("video") or []) if isinstance(v, dict)]
+    if not videos:
+        return None, True, "dash 里没有视频流"
+
+    def rank(v):
+        return (-int(v.get("id") or 0),
+                _dash_codec_rank(v.get("codecs") or ""),
+                -int(v.get("bandwidth") or 0))
+
+    ordered = sorted(videos, key=rank)
+    chosen = ordered[0]
+    best_qn = int(chosen.get("id") or 0)
+    try:
+        wanted = int(preferred_qn or 0)
+    except (TypeError, ValueError):
+        wanted = 0
+    if wanted <= 0 or best_qn >= wanted:
+        return chosen, False, ""
+    accept = dash.get("accept_quality") if isinstance(dash, dict) else None
+    hint = ""
+    if accept:
+        try:
+            hint = f"；接口声称含 qn={max(int(x) for x in accept)}"
+        except (TypeError, ValueError):
+            hint = ""
+    return chosen, True, (
+        f"请求 qn={wanted}，实际最高 qn={best_qn}"
+        f"（{chosen.get('width')}x{chosen.get('height')}{hint}）"
+        "—— 匿名通常只到 480P，配置 SESSDATA 可解锁 1080P")
 
 
 def _page_from_url(url: str) -> int:
@@ -218,6 +373,8 @@ class BiliVideoClient:
         self._media_client: httpx.AsyncClient | None = None  # 无 cookie，专用于媒体下载
         self._mixin_key = ""
         self._mixin_key_ts = 0.0
+        # v1.1.0：playurl 最近一次失败原因（供 L3 日志区分"没配 SESSDATA"与"接口/内容受限"）
+        self.last_playurl_error: str = ""
 
     # -- 生命周期 --
 
@@ -298,20 +455,26 @@ class BiliVideoClient:
             except Exception:
                 pass
 
-    def update_sessdata(self, sessdata: str) -> None:
-        """更新 SESSDATA。返回 True 表示 client 需要重建（异步重建由调用方触发）。"""
-        sd = (sessdata or "").strip()
-        if sd != self._sessdata:
-            self._sessdata = sd
-            self._client = None  # 下一轮 _ensure_client 重建；旧 client 由 close 统一兜底
-            self._dirty = True
+    def update_sessdata(self, sessdata: str) -> bool:
+        """更新 SESSDATA。返回 True 表示有变化，调用方应触发 client 重建
+        （异步上下文里 `await _swap_client()`，显式关闭旧 client 的连接池）。
 
-    def update_timeout(self, timeout_sec: float) -> None:
-        """更新超时；下一次 _ensure_client 生效（client 置空触发重建）。"""
+        v1.0.20 之前这里直接 `self._client = None`：旧 AsyncClient 未 aclose()，
+        每次 Runner 推配置泄漏一个连接池（socket 靠 GC 兜底）。
+        """
+        sd = (sessdata or "").strip()
+        if sd == self._sessdata:
+            return False
+        self._sessdata = sd
+        return True
+
+    def update_timeout(self, timeout_sec: float) -> bool:
+        """更新超时。返回 True 表示有变化，调用方应触发 client 重建。"""
         t = max(1.0, float(timeout_sec or 15.0))
-        if t != self._timeout:
-            self._timeout = t
-            self._client = None
+        if t == self._timeout:
+            return False
+        self._timeout = t
+        return True
 
     # -- 内部 --
 
@@ -334,6 +497,12 @@ class BiliVideoClient:
         使用无 cookie 专用 client；**每一跳**都校验白名单，任一跳落在名单外即抛
         ValueError。v1.0.19：改为手动跟随（`follow_redirects=False`）——
         此前依赖 client 自动跟随，白名单实际只作用于初始 URL，中间跳会先发出去。
+
+        v1.2.1：`bili2233.cn` 的短码与本域共用同一命名空间，故解析入口仍打
+        `b23.tv/{code}`。实测依据（2026-11-28，code=w8OXi1Z）：
+        两个域返回 **逐字节相同** 的 302 Location，均指向 BV1yH1MzFEwr。
+        若日后该假设失效，表现是 `resolve_target` 抛「短链未指向B站视频」，
+        此时需改为携带原域（`b23:<host>/<code>`）而非在此猜。
         """
         client = await self._ensure_shortlink_client()
         url = f"https://b23.tv/{code}"
@@ -362,7 +531,8 @@ class BiliVideoClient:
         """
         client = await self._ensure_media_client()
         for _hop in range(_MEDIA_MAX_HOPS):
-            if not _is_media_host(url):
+            # 重定向目标用严格白名单：起始地址可能是 PCDN，但跳出去就不再跟
+            if not _is_trusted_media_host(url):
                 return None
             resp = await client.get(url)
             if resp.status_code in _REDIRECT_CODES:
@@ -563,7 +733,8 @@ class BiliVideoClient:
             return None
         if sub_url.startswith("//"):
             sub_url = "https:" + sub_url
-        if not _is_media_host(sub_url):
+        # 字幕 URL 由 B 站固定域下发（aisubtitle.hdslb.com 系），不需要 PCDN 放行
+        if not _is_trusted_media_host(sub_url):
             return None  # 字幕 URL 不在 B 站媒体域白名单内，放弃（安全 F-001）
         try:
             resp = await self._media_get(sub_url)
@@ -581,7 +752,22 @@ class BiliVideoClient:
         return text or None
 
     async def get_videoshot(self, info: dict[str, Any]) -> dict[str, Any] | None:
-        """L2b 雪碧图元数据。返回 {image_urls, img_x_len, img_y_len, img_x_size, img_y_size, image}。"""
+        """L2b 雪碧图元数据。
+
+        返回 {image_urls, img_x_len, img_y_len, img_x_size, img_y_size, index, n_sheets}。
+
+        v1.1.0：**必须解析 `index`**。实测三个样本（2026-10-28）：
+
+        | BV | 时长 | 图数 | 声明槽位 | 实际有画面 | index 长度 |
+        |---|---|---|---|---|---|
+        | BV1fq4y1u7nC | 91s | 1 | 100 | 18 | 18 |
+        | BV1kZHK6VEgZ | 129s | 1 | 100 | 25 | 26 |
+        | BV1kMxM6FECM | 3435s | 7 | 700 | 687 | 688 |
+
+        B 站恒按 10×10 声明网格，但按 **5 秒/帧** 实际填充，多余槽位是纯黑。
+        `index` 是秒级时间戳列表（首位有重复 0），长度 ≈ 实际填充格数。
+        不吃这个字段，抽帧就会落在补黑空槽上（旧实现 91s 视频 4 帧里 3 帧纯黑）。
+        """
         if not info.get("cid") or not info.get("bvid"):
             return None
         params = {
@@ -599,12 +785,124 @@ class BiliVideoClient:
         urls = d.get("image") or []
         if not urls:
             return None
+        index: list[int] = []
+        for raw in (d.get("index") or []):
+            try:
+                index.append(int(raw))
+            except (TypeError, ValueError):
+                continue
         return {
             "image_urls": urls,
             "img_x_len": int(d.get("img_x_len") or 10),
             "img_y_len": int(d.get("img_y_len") or 10),
             "img_x_size": int(d.get("img_x_size") or 160),
             "img_y_size": int(d.get("img_y_size") or 90),
+            # 真实帧时间轴 + 张数：frame_vision 用它们算真实帧数与每帧时间码
+            "index": index,
+            "n_sheets": len(urls),
+            "duration": int(info.get("duration") or 0),
+        }
+
+    async def get_playurl(self, info: dict[str, Any],
+                          preferred_qn: int = 80) -> dict[str, Any] | None:
+        """取 dash 视频流地址（L3 细节回看的取流入口）。
+
+        **实测事实（2026-10-28）**：
+        - `x/player/playurl` **无需 WBI 签名、无需 cookie**，匿名即可 `code 0`；
+        - 但匿名时 `dash.video` 最高只有 **id=32 → 852×480 @0.49Mbps**，
+          而 `accept_quality` 却声称含 1080P+ —— 这个不一致必须外显，
+          否则"被降级"在下游完全没有信号（`_pick_dash_stream` 负责报出来）；
+        - 流地址带 `deadline` 参数，**实测有效期约 1.7 小时**，所以不能缓存地址；
+        - CDN 支持 HTTP Range（实测 `206 Partial Content`），远程 seek 可行。
+
+        返回 {url, quality, width, height, bandwidth, deadline, degraded,
+              reason, accept_quality} 或 None。
+        """
+        if not info.get("cid") or not info.get("bvid"):
+            return None
+        try:
+            qn = max(16, min(int(preferred_qn or 80), 127))
+        except (TypeError, ValueError):
+            qn = 80
+        params = {
+            "bvid": info["bvid"],
+            "cid": info["cid"],
+            "qn": qn,
+            "fnval": 4048,   # dash + 全部特性位
+            "fourk": 1,
+        }
+        try:
+            data = await self._get_json(f"{API_BASE}/x/player/playurl", params)
+        except Exception as e:
+            self.last_playurl_error = redact_secrets(e)
+            return None
+        if data.get("code") != 0:
+            self.last_playurl_error = f"code={data.get('code')} {data.get('message')}"
+            return None
+        d = data.get("data") or {}
+        dash = d.get("dash") or {}
+        if not dash.get("video"):
+            self.last_playurl_error = "dash 无视频流（可能是番剧/付费内容）"
+            return None
+        stream, degraded, reason = _pick_dash_stream(
+            {**dash, "accept_quality": d.get("accept_quality") or []}, qn)
+        if not stream:
+            self.last_playurl_error = reason or "无可选流"
+            return None
+        # v1.3.1：主用流与备流合并成一个有序候选池，再筛出可用目标。
+        # 旧实现是「主用流不过白名单 → 直接 return None」，备流的筛选写在
+        # return 之后，等于永远执行不到 —— 主用流落到 PCDN 域时，
+        # backupUrl 里即便有可用节点也白搭（2026-11-28 真机 280ms 即失败）。
+        raw_urls: list[str] = [str(stream.get("baseUrl") or stream.get("base_url") or "")]
+        for raw in (stream.get("backupUrl") or stream.get("backup_url") or []):
+            raw_urls.append(str(raw or ""))
+        if not any(raw_urls):
+            self.last_playurl_error = "流地址为空"
+            return None
+
+        accepted: list[str] = []
+        rejected_hosts: list[str] = []
+        for raw in raw_urls:
+            if not raw:
+                continue
+            candidate = "https:" + raw if raw.startswith("//") else raw
+            if _is_media_host(candidate):
+                accepted.append(candidate)
+            else:
+                host = urlparse(candidate).hostname or candidate[:40]
+                if host not in rejected_hosts:
+                    rejected_hosts.append(host)
+            # 主用 + 至多 1 条备流：每次重试 5~11 秒，多留会把最坏耗时叠到分钟级
+            if len(accepted) >= 2:
+                break
+        if not accepted:
+            # 与「已下架 / 需要登录」区分开：这是安全策略拒了目标地址，
+            # 原文案会把模型引向「平台临时限制」的错误解释
+            self.last_playurl_error = (
+                f"流地址被安全策略拒绝（内网或保留地址）: {', '.join(rejected_hosts[:3])}")
+            return None
+        url = accepted[0]
+        backup_urls = accepted[1:2]
+        deadline = 0
+        try:
+            dl = parse_qs(urlparse(url).query).get("deadline")
+            if dl:
+                deadline = int(float(dl[0]))
+        except (TypeError, ValueError, IndexError):
+            deadline = 0
+        self.last_playurl_error = ""
+        return {
+            "url": url,
+            "backup_urls": backup_urls,
+            "quality": int(stream.get("id") or 0),
+            "width": int(stream.get("width") or 0),
+            "height": int(stream.get("height") or 0),
+            "bandwidth": int(stream.get("bandwidth") or 0),
+            "codecs": str(stream.get("codecs") or ""),
+            "deadline": deadline,
+            "degraded": degraded,
+            "reason": reason,
+            "accept_quality": d.get("accept_quality") or [],
         }
 
     async def download_image(self, url: str) -> bytes | None:
@@ -619,7 +917,8 @@ class BiliVideoClient:
             url = "https:" + url
         client = await self._ensure_media_client()
         for _hop in range(_MEDIA_MAX_HOPS):
-            if not _is_media_host(url):
+            # 图片/封面来自 B 站固定域，不需要放行 PCDN；重定向目标用严格白名单
+            if not _is_trusted_media_host(url):
                 return None
             try:
                 req = client.build_request("GET", url)

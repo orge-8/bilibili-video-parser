@@ -193,8 +193,15 @@ class TestCommandPatterns:
     def _pattern():
         src = (PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8")
         m = re.search(r'@Command\(\s*"[^"]+",\s*pattern=r"([^"]+)"', src)
-        assert m, "未找到 @Command 正则"
-        return re.compile(m.group(1))
+        if m:
+            return re.compile(m.group(1))
+        # v1.1.0：bili_parse 的正则提为模块常量 `_RE_CMD_BILI`（便于单独断言
+        # "新命令不被旧命令抢走"）。这里按常量名回查，断言一条不减。
+        m = re.search(r'@Command\(\s*"[^"]+",\s*pattern=(\w+)\)', src)
+        assert m, "未找到 @Command 正则（既不是字面量，也未引用模块常量）"
+        const = getattr(plugin_module, m.group(1), None)
+        assert isinstance(const, str), f"常量 {m.group(1)} 未在 plugin 模块中定义"
+        return re.compile(const)
 
     def test_bili_command_matches_documented_forms(self):
         pat = self._pattern()

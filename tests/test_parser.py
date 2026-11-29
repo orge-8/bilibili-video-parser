@@ -69,6 +69,16 @@ class TestExtract:
         hits = extract_targets_from_text("https://b23.tv/AbCdEf 看这个")
         assert hits == [("AbCdEf", "b23")]
 
+    def test_bili2233_short_link(self):
+        """v1.2.1：B 站并行短链域 bili2233.cn 必须与 b23.tv 同等识别。
+
+        2026-11-28 真机：QQ 分享卡片短链即为此域，旧正则漏认导致工具
+        三次调用均返回「无法识别视频目标」。
+        """
+        hits = extract_targets_from_text("https://bili2233.cn/AbCdEf 看这个")
+        assert hits == [("AbCdEf", "b23")]
+        assert extract_targets_from_text("https://www.bili2233.cn/AbCdEf") == [("AbCdEf", "b23")]
+
     def test_dedup_same_bv(self):
         text = "BV1xx411c7XZ 和 https://www.bilibili.com/video/BV1xx411c7XZ 同一个"
         hits = extract_targets_from_text(text)
@@ -89,6 +99,11 @@ class TestExtract:
 
     def test_explicit_target_b23(self):
         t = parse_explicit_target("https://b23.tv/AbCdEf")
+        assert t.video_id == "b23:AbCdEf"
+
+    def test_explicit_target_bili2233(self):
+        """v1.2.1：短链码与 b23.tv 共用命名空间，故编码仍为 `b23:<code>`。"""
+        t = parse_explicit_target("https://bili2233.cn/AbCdEf")
         assert t.video_id == "b23:AbCdEf"
 
     def test_explicit_target_invalid(self):
@@ -434,6 +449,8 @@ class TestV101Fixes:
         assert plugin_module._has_target_hint("av4000")
         assert plugin_module._has_target_hint("BV1xx411c7XZ")
         assert plugin_module._has_target_hint("https://b23.tv/AbCdEf")
+        # v1.2.1：预筛与 _B23_RE 域名集合必须一致，漏判会让 hook 静默跳过解析
+        assert plugin_module._has_target_hint("https://bili2233.cn/AbCdEf")
         # 不误报
         assert not plugin_module._has_target_hint("av 123456")
         assert not plugin_module._has_target_hint("lava java 咖啡")
@@ -444,13 +461,17 @@ class TestV101Fixes:
         assert "不是" in plugin_module._INJECT_HEADER and "指令" in plugin_module._INJECT_HEADER
 
     def test_bili_video_domain_whitelist(self):
-        """媒体域白名单与短链域白名单行为。"""
+        """媒体域准入：拒绝内网/保留地址，公网目标放行（v1.3.1 改判定规则）。"""
         from bili_video import _is_media_host
         assert _is_media_host("https://i0.hdslb.com/bfs/x.jpg")
         assert _is_media_host("//i0.hdslb.com/x.jpg".replace("//", "https://"))
         assert not _is_media_host("http://169.254.169.254/x.jpg")
-        assert not _is_media_host("https://evil.example.com/x.jpg")
+        # v1.3.1：域名 allowlist 已废——B 站 playurl 会下发 PCDN 边缘节点
+        # （如 mv0bw83m.edge.mountaintoys.cn），陌生公网域必须放行，
+        # 否则同一视频会时好时坏。安全边界移到「内网地址」这一层。
+        assert _is_media_host("https://evil.example.com/x.jpg")
         assert not _is_media_host("")
+        assert not _is_media_host("http://127.0.0.1/x.jpg")
 
     def test_bili_video_no_url_in_error(self, plugin):
         """resolve 失败的异常消息不包含重定向 URL（防半盲 SSRF 回显）。"""
